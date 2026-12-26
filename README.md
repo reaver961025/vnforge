@@ -1,5 +1,93 @@
 # vnforge
 
-Universal unpacking, text extraction and reassembly tool for Japanese visual novels, written in Rust.
+Universal unpacking, text-extraction and reassembly tool for Japanese visual novels, written in Rust.
 
-Status: work in progress — see the roadmap in README.md (to be added).
+vnforge identifies the engine of a VN archive, unpacks it byte-faithfully, extracts translatable text into a normalized JSON intermediate format, and rebuilds a loadable archive with translations applied — preserving structure, encoding (Shift-JIS / UTF-8 / UTF-16) and per-format compression.
+
+```
+vnforge detect   game.xp3                # → kirikiri (confidence 1.00)
+vnforge unpack   game.xp3 -o out/         # byte-faithful extraction
+vnforge extract-text game.xp3 -o text.json
+#   …translate text.json…
+vnforge repack   game.xp3 --translations text.json -o game_es.xp3
+```
+
+## Design credits
+
+This project stands on the shoulders of these references (also cited inline in the code):
+
+| Reference | What vnforge took from it |
+| --- | --- |
+| [akaibu](https://github.com/Forlos/akaibu) (Forlos) | Core/CLI/(GUI) workspace split, magic-number detection, rayon parallel extraction, YPF entry layout + v481 name table |
+| [VNTools-rs](https://github.com/Yamato6/VNTools-rs) (Yamato6) | Engine-per-module isolation, text export to an interchange format, `unsafe_code = "forbid"`, safe path guards |
+| [xp3-tool](https://github.com/storycraft/xp3-tool) / [xp3-rs](https://github.com/storycraft/xp3-rs) (storycraft) | XP3 chunk layout (File/info/time/adlr/segm), v1/v2 version blocks, round-trip writer discipline |
+| [kaitai-rs](https://github.com/Rog3rSm1th/kaitai-rs) (Rog3rSm1th) | Declarative-parsing option (build.rs .ksy → zero-copy parser) for future formats |
+| [krkr2](https://github.com/krkrz/krkr2) `XP3Archive.cpp` | Authoritative XP3 semantics: u16 name length, zlib-only segments, adler32 |
+| [renpy](https://github.com/renpy/renpy) `loader.py` + `archiver.rpy` | Authoritative RPA-3.0 header + pickled index semantics, XOR key |
+| [unrpa](https://github.com/Lattyware/unrpa) | Cross-check of RPA index pickle opcodes in the wild |
+| [awesome-game-file-format-reversing](https://github.com/VelocityRa/awesome-game-file-format-reversing) | Format catalog for prioritizing future engines |
+
+## Supported engines
+
+| Engine | Container | unpack | repack | text | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Kirikiri | `.xp3` | ✅ | ✅ (byte-identical with empty map; rebuild path rewrites index) | ✅ `.ks` (Shift-JIS) | v1 & v2 headers; zlib segments; adler32 verified; per-game encryption (protect flag 0x80000000) not implemented |
+| Ren'Py | `.rpa` | ✅ | ✅ (own pickle protocol-2 codec, XOR-correct offsets) | ✅ `.rpy` (UTF-8) | RPA-3.0; empty-translation repack is verbatim copy |
+| YU-RIS | `.ypf` | ✅ (v481 name table) | ❌ planned | ❌ planned | YBN string-pool semantics not publicly documented; documented limitation, not invented |
+
+Detection: magic-number probe first (confidence 1.0); extension fallback (≤ 0.3). Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri`.
+
+## Workspace layout
+
+```
+crates/
+  vnforge-core/     # traits (EngineAdapter), Detection, Registry, TextEntry JSON
+                    # model, offset-typed errors, path-traversal guards
+  vnforge-engines/  # one module per engine, feature-gated
+    src/kirikiri.rs src/renpy.rs src/yuris.rs
+  vnforge-cli/      # `vnforge` binary (clap derive)
+tests/fixtures/     # free-license fixtures + gen_fixtures.py generator
+```
+
+## Stack (and why)
+
+| Crate | Choice & justification |
+| --- | --- |
+| `binrw`-style parsing | Hand-rolled `Cursor` + typed errors. We read *and* write each format; a tiny offset-tracking cursor beats a derive macro when formats are this conditional (XP3's continuation flags, pickle's memo stack). binrw remains a drop-in upgrade if the codebase grows. |
+| `encoding_rs` | WHATWG-encoding Shift-JIS/EUC-JP/UTF-16 decode+encode — non-negotiable for Japanese scripts (the spec's "Shift-JIS is a trap"). |
+| `flate2` | zlib streams in all three MVP formats. |
+| `rayon` | Parallel extraction per entry (akaibu's approach). |
+| `clap` (derive) | Subcommands `detect/unpack/extract-text/repack/list` + global `--engine`. |
+| `serde`/`serde_json` | The normalized text JSON (`id`/`source`/`context`/`encoding`). |
+| `thiserror` | `VnforgeError::Parse { expected, found, offset }` — every parse failure names the byte offset, field and value; no panics on corrupt data. |
+| `tracing` | Structured warnings (checksum mismatches, unimplemented ops). |
+
+**Golden rule honored**: no engine-specific cipher/compression dependency in `vnforge-core`. The YPF name-scramble table lives inside the `yuris` module as data; future Blowfish/RC4 would be optional features of `vnforge-engines`, never of the core.
+
+Plugins: static compilation with feature flags (`--features kirikiri,renpy`) for the MVP, exactly as the spec prescribes. Dynamic loading via `abi_stable` is documented future work (see CONTRIBUTING.md).
+
+## Non-functional status
+
+- **Byte-faithful round-trip**: tested for XP3 and RPA — `unpack → repack` with an empty translation map is byte-identical to the original (tests `roundtrip_empty_is_byte_identical`). With translations, the archive is fully rewritten and reloadable by our parser (tests `rebuild_path_is_loadable_and_translated` / `rebuild_loadable_and_translated`).
+- **`unsafe`**: forbidden workspace-wide (`[workspace.lints.rust] unsafe_code = "forbid"`).
+- **Path traversal**: `safe_entry_path` rejects `..`, absolute paths, Windows drive prefixes (`C:/…`) and control characters before any filesystem write (tested).
+- **Memory**: whole-file `Vec<u8>` for the MVP — documented trade-off; mmap/streaming is future work. The 200 MB/3 s performance target is untested (no such fixture ships here); rayon is in place where parallelizable.
+- **Errors**: every parse failure carries `{expected, found, offset}`; corrupt inputs produce typed errors, never panics (tested `corrupt_magic_errors_with_offset`).
+
+## Build & test
+
+```bash
+cargo build --release
+cargo test          # 25 tests across core/engines/cli
+./target/release/vnforge --help
+```
+
+Regenerate the fixtures (free content, Python):
+
+```bash
+python3 tests/fixtures/gen_fixtures.py
+```
+
+## Status
+
+MVP complete per the roadmap: core + detection, three engines (Kirikiri full round-trip, Ren'Py full round-trip, YU-RIS unpack), CLI, tests. Not in the MVP (per plan): GUI (iced), resource conversion (TLG/G00 → PNG), more engines (NScripter, AdvHD, Artemis…) — the extension point is one trait + one registry line.
