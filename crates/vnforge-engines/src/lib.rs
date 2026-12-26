@@ -28,6 +28,8 @@ pub mod majiro;
 pub mod buriko;
 #[cfg(feature = "link6")]
 pub mod link6;
+#[cfg(feature = "catsystem")]
+pub mod catsystem;
 
 use std::sync::Arc;
 
@@ -69,6 +71,10 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "link6")]
     {
         builder = builder.register(Arc::new(link6::Link6Adapter));
+    }
+    #[cfg(feature = "catsystem")]
+    {
+        builder = builder.register(Arc::new(catsystem::CatsystemAdapter));
     }
     builder.build()
 }
