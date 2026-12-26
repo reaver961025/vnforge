@@ -39,8 +39,8 @@ This project stands on the shoulders of these references (also cited inline in t
 | Majiro | `.arc` | ✅ | ✅ (GARbro writer: CRC32-sorted records) | ⚠️ plain `.txt`/`.s` only | `MajiroArcV1-3.000`; CRC32 name hashes; `.mjo` string pool undocumented — not guessed |
 | AdvHD | `.arc` | ✅ | ✅ | ⚠️ plain `.txt`/`.s` only | `BURIKO ARC20`, 0x80 entries; `bw  ` sound header (0x40) skipped like akaibu; `.ws2` per-game XOR out of scope |
 | Willplus | `.arc` | ✅ | ✅ | ⚠️ plain `.txt` only | `LINK6\x86\x31`, size-prefixed records, UTF-16LE names; cg-BMP XOR needs sibling `params.dat` — out of single-file scope |
-| CatSystem2 | `.int` | ✅ | ✅ | ✅ `.cst` (Shift-JIS) | `KIF\0`; 0x48 v2 + legacy 0x28 v1 records; encrypted `__key__.dat` archives typed-error; **differentially verified byte-identical vs GarEx both directions** |
-| QLIE | `.pack` | ✅ (V1/V2) | ⚠️ verbatim-only (GARbro CanWrite=false) | ⚠️ plain `.txt`/`.s` only | footer `FilePackVerX.Y`; V1/V2 name+entry XOR (MMX PAddD lanes, unsafe-free port); `'1PC\xFF'` decompression; V3.x needs key.fkey → typed error |
+| CatSystem2 | `.int` | ✅ | ✅ | ✅ `.cst` (Shift-JIS) | `KIF\0`; 0x48 v2 + legacy 0x28 v1 records; **encrypted Frontwing variant**: Blowfish key derived from the in-file seed (MT port), names via per-game key in `VNFORGE_CATSYSTEM_KEY` (typed error if absent); plain variant differentially verified vs GarEx |
+| QLIE | `.pack` | ✅ (V1/V2/V3.0/V3.1) | ⚠️ verbatim-only (GARbro CanWrite=false) | ⚠️ plain `.txt`/`.s` only | footer `FilePackVerX.Y`; V1/V2 name+entry XOR (MMX lanes); **V3.x: key material embedded in the 0x440 trailer** (researched via akaibu/GARbro — no external key.fkey needed), hash-data stream decrypt, `pack_keyfile` method-1/2 chains, `'1PC\xFF'` decompression |
 
 Detection: magic-number probe first (confidence 1.0); extension fallback (≤ 0.3). Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri`.
 
@@ -85,7 +85,7 @@ Plugins: static compilation with feature flags (`--features kirikiri,renpy`) for
 
 ```bash
 cargo build --release
-cargo test          # 54 tests across core/engines/cli
+cargo test          # 60 tests across core/engines/cli
 ./target/release/vnforge --help
 ```
 
