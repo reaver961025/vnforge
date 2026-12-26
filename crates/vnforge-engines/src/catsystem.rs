@@ -27,6 +27,10 @@ use std::path::Path;
 
 use rayon::prelude::*;
 
+#[path = "catsystem_crypto.rs"]
+mod catsystem_crypto;
+use catsystem_crypto::{decipher_name, main_key_from_env, Blowfish, MersenneTwister};
+
 use vnforge_core::{
     write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
     UnpackReport, VnforgeError,
@@ -59,6 +63,9 @@ struct IntEntry {
 #[derive(Debug)]
 struct IntArchive {
     entries: Vec<IntEntry>,
+    /// Encrypted Frontwing variant: the Blowfish instance for data +
+    /// offset/size pairs.
+    blowfish: Option<Blowfish>,
 }
 
 fn parse_int(data: &[u8]) -> Result<IntArchive> {
@@ -72,12 +79,11 @@ fn parse_int(data: &[u8]) -> Result<IntArchive> {
     if count == 0 || count > 500_000 {
         return Err(bad(4, "sane entry count", &count.to_string()));
     }
-    // Encrypted Frontwing archives: first record is __key__.dat.
+    // Encrypted Frontwing archives: first record is __key__.dat; its size
+    // field (first record +0x44) carries the Blowfish-key seed. The
+    // per-game main key (for names) comes from the environment.
     if data.get(8..8 + KEY_ENTRY.len()).is_some_and(|s| s.starts_with(KEY_ENTRY)) {
-        return Err(VnforgeError::engine(
-            "catsystem",
-            "encrypted CatSystem2 archive (Frontwing __key__.dat scheme) needs the game key",
-        ));
+        return parse_int_encrypted(data, count);
     }
     // Try v2 (0x40 names) then legacy v1 (0x20 names) — GarEx probe order.
     for (name_size, record_size) in [(NAME_SIZE, RECORD_SIZE), (NAME_SIZE_V1, RECORD_SIZE_V1)] {
@@ -108,16 +114,71 @@ fn parse_int(data: &[u8]) -> Result<IntArchive> {
             });
         }
         if ok && entries.len() == count {
-            return Ok(IntArchive { entries });
+            return Ok(IntArchive { entries, blowfish: None });
         }
     }
     Err(bad(8, "INT directory records", "no valid layout"))
 }
 
-fn entry_bytes(data: &[u8], e: &IntEntry) -> Result<Vec<u8>> {
-    data.get(e.offset as usize..(e.offset + e.size) as usize)
-        .map(|s| s.to_vec())
-        .ok_or_else(|| bad(e.offset, "entry slice", "out of bounds"))
+/// Encrypted variant parse (GARbro OpenEncrypted): seed at first
+/// record +0x44 → MT(seed).rand() → Blowfish key; entries 1..count-1 with
+/// names deciphered via MT(main_key + i) and (offset, size) deciphered
+/// with the shared Blowfish instance.
+fn parse_int_encrypted(data: &[u8], count: usize) -> Result<IntArchive> {
+    if count <= 1 {
+        return Err(bad(4, "entries beyond __key__.dat", &count.to_string()));
+    }
+    let seed = le32(data, 8 + 0x44)?;
+    let mut tw = MersenneTwister::new(seed);
+    let bf_key = tw.rand().to_le_bytes();
+    let blowfish = Blowfish::new(&bf_key);
+    let main_key = main_key_from_env()?;
+    let mut entries = Vec::with_capacity(count - 1);
+    for i in 1..count {
+        let p = 8 + i * RECORD_SIZE;
+        if p + RECORD_SIZE > data.len() {
+            return Err(bad(p as u64, "encrypted record", "EOF"));
+        }
+        let mut name_buf = data[p..p + NAME_SIZE].to_vec();
+        let off_e = le32(data, p + NAME_SIZE)?;
+        let size_e = le32(data, p + NAME_SIZE + 4)?;
+        let (offset, size) = blowfish.decipher(off_e, size_e);
+        let offset = offset as u64;
+        let size = size as u64;
+        // name key: MT(main_key + i)
+        let mut tw2 = MersenneTwister::new(0);
+        tw2.srand(main_key.wrapping_add(i as u32));
+        let name_key = tw2.rand();
+        decipher_name(&mut name_buf, name_key);
+        let nul = name_buf.iter().position(|&b| b == 0).unwrap_or(NAME_SIZE);
+        if nul == 0 {
+            return Err(bad(p as u64, "deciphered name", "empty"));
+        }
+        let (name, _, _) = encoding_rs::SHIFT_JIS.decode(&name_buf[..nul]);
+        if offset + size > data.len() as u64 {
+            return Err(bad(p as u64, "entry within file", "out of bounds"));
+        }
+        entries.push(IntEntry {
+            name: name.into_owned(),
+            offset,
+            size,
+        });
+    }
+    Ok(IntArchive {
+        entries,
+        blowfish: Some(blowfish),
+    })
+}
+
+fn entry_bytes(data: &[u8], arc: &IntArchive, e: &IntEntry) -> Result<Vec<u8>> {
+    let mut bytes = data
+        .get(e.offset as usize..(e.offset + e.size) as usize)
+        .ok_or_else(|| bad(e.offset, "entry slice", "out of bounds"))?
+        .to_vec();
+    if let Some(bf) = &arc.blowfish {
+        bf.decipher_bytes(&mut bytes);
+    }
+    Ok(bytes)
 }
 
 /// `.cst` scenario scripts are Shift-JIS; dialogue lines carry Japanese
@@ -128,7 +189,7 @@ fn text_entries(data: &[u8], arc: &IntArchive) -> Result<Vec<TextEntry>> {
         if !e.name.ends_with(".cst") {
             continue;
         }
-        let bytes = entry_bytes(data, e)?;
+        let bytes = entry_bytes(data, arc, e)?;
         let (text, _, _) = encoding_rs::SHIFT_JIS.decode(&bytes);
         for (i, line) in text.lines().enumerate() {
             if line.contains('「') || line.contains('。') || line.contains('、') {
@@ -168,7 +229,7 @@ impl EngineAdapter for CatsystemAdapter {
         let mut files = 0usize;
         let mut total_bytes = 0u64;
         for e in &arc.entries {
-            let bytes = entry_bytes(&data, e)?;
+            let bytes = entry_bytes(&data, &arc, e)?;
             write_entry(output_dir, &e.name, &bytes)?;
             files += 1;
             total_bytes += bytes.len() as u64;
@@ -198,7 +259,7 @@ impl EngineAdapter for CatsystemAdapter {
         // applied to .cst scripts (Shift-JIS re-encoded).
         let mut items: Vec<(String, Vec<u8>)> = Vec::new();
         for e in &arc.entries {
-            let mut bytes = entry_bytes(&data, e)?;
+            let mut bytes = entry_bytes(&data, &arc, e)?;
             if e.name.ends_with(".cst") {
                 let id_prefix = format!("{}:", e.name);
                 if translations.keys().any(|k| k.starts_with(&id_prefix)) {
@@ -246,6 +307,9 @@ impl EngineAdapter for CatsystemAdapter {
 mod tests {
     use super::*;
 
+    /// env vars are process-global; tests that touch them must serialize.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn fixture(name: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")
@@ -283,6 +347,54 @@ mod tests {
         let entries = CatsystemAdapter.extract_text(&fixture("catsystem.int")).unwrap();
         assert!(entries.iter().any(|e| e.id == "00Start.cst:1"));
         assert!(entries.iter().all(|e| e.encoding == TextEncoding::ShiftJis));
+    }
+
+    #[test]
+    fn encrypted_unpack_with_env_key() {
+        let _guard = ENV_LOCK.lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("VNFORGE_CATSYSTEM_KEY", "1a2b3c4d");
+        let rep = CatsystemAdapter
+            .unpack(&fixture("catsystem_enc.int"), dir.path())
+            .unwrap();
+        assert_eq!(rep.files, 3);
+        let cst = std::fs::read(dir.path().join("00Start.cst")).unwrap();
+        let (t, _, _) = encoding_rs::SHIFT_JIS.decode(&cst);
+        assert!(t.contains("暗号テスト"));
+        let png = std::fs::read(dir.path().join("evbg.png")).unwrap();
+        // stored size is 8-aligned (real packs keep padding); the PNG
+        // prefix must decode cleanly
+        assert!(png.len() >= 19);
+        assert_eq!(&png[..20], &b"\x89PNG-catsys-enc-fake"[..]);
+        std::env::remove_var("VNFORGE_CATSYSTEM_KEY");
+    }
+
+    #[test]
+    fn mt_and_name_parity() {
+        let _guard = ENV_LOCK.lock();
+        // Python reference: MT.srand(0x1A2B3C4E).rand() = 0x3c803ac7.
+        let mut tw = MersenneTwister::new(0);
+        tw.srand(0x1A2B_3C4E);
+        let nk = tw.rand();
+        assert_eq!(nk, 0x3C80_3AC7, "MT parity failed");
+        // DecipherName with this key on the fixture's first stored name
+        // must yield "00Start.cst".
+        let data = std::fs::read(fixture("catsystem_enc.int")).unwrap();
+        let mut nm = data[8 + 0x48..8 + 0x48 + 0x40].to_vec();
+        decipher_name(&mut nm, nk);
+        let nul = nm.iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&nm[..nul], b"00Start.cst", "name decipher failed");
+    }
+
+    #[test]
+    fn encrypted_missing_key_errors_typed() {
+        // env vars are process-global; serialize with the key test.
+        let _guard = ENV_LOCK.lock();
+        std::env::remove_var("VNFORGE_CATSYSTEM_KEY");
+        let err = CatsystemAdapter
+            .unpack(&fixture("catsystem_enc.int"), tempfile::tempdir().unwrap().path())
+            .unwrap_err();
+        assert!(matches!(err, VnforgeError::Engine { .. }), "got {err:?}");
     }
 
     #[test]
