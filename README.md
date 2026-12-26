@@ -34,6 +34,11 @@ This project stands on the shoulders of these references (also cited inline in t
 | Kirikiri | `.xp3` | ✅ | ✅ (byte-identical with empty map; rebuild path rewrites index) | ✅ `.ks` (Shift-JIS) | v1 & v2 headers; zlib segments; adler32 verified; per-game encryption (protect flag 0x80000000) not implemented |
 | Ren'Py | `.rpa` | ✅ | ✅ (own pickle protocol-2 codec, XOR-correct offsets) | ✅ `.rpy` (UTF-8) | RPA-3.0; empty-translation repack is verbatim copy |
 | YU-RIS | `.ypf` | ✅ (v481 name table) | ❌ planned | ❌ planned | YBN string-pool semantics not publicly documented; documented limitation, not invented |
+| NScripter | `.nsa` | ✅ | ✅ (rebuild uncompressed, GARbro writer layout) | ✅ `0.ks` (Shift-JIS) | big-endian index; ONScripter LZSS (MSB-first, ring 256, len j+2); SPB/NBZ = typed Unsupported |
+| Artemis | `.pfs` | ✅ | ✅ (re-derives SHA1 key from rebuilt index) | ✅ `.txt` (UTF-8/SJIS fallback) | pf2/pf6/pf8; data XOR = SHA1(index), per-entry restart; SCR `.s` blob text undocumented |
+| Majiro | `.arc` | ✅ | ✅ (GARbro writer: CRC32-sorted records) | ⚠️ plain `.txt`/`.s` only | `MajiroArcV1-3.000`; CRC32 name hashes; `.mjo` string pool undocumented — not guessed |
+| AdvHD | `.arc` | ✅ | ✅ | ⚠️ plain `.txt`/`.s` only | `BURIKO ARC20`, 0x80 entries; `bw  ` sound header (0x40) skipped like akaibu; `.ws2` per-game XOR out of scope |
+| Willplus | `.arc` | ✅ | ✅ | ⚠️ plain `.txt` only | `LINK6\x86\x31`, size-prefixed records, UTF-16LE names; cg-BMP XOR needs sibling `params.dat` — out of single-file scope |
 
 Detection: magic-number probe first (confidence 1.0); extension fallback (≤ 0.3). Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri`.
 
@@ -78,7 +83,7 @@ Plugins: static compilation with feature flags (`--features kirikiri,renpy`) for
 
 ```bash
 cargo build --release
-cargo test          # 25 tests across core/engines/cli
+cargo test          # 45 tests across core/engines/cli
 ./target/release/vnforge --help
 ```
 
