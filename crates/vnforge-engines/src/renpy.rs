@@ -53,9 +53,11 @@ const TUPLE: u8 = b't';
 const NONE: u8 = b'N';
 const SHORT_BINUNICODE: u8 = 0x8c;
 const BINUNICODE: u8 = b'X';
+const BINSTRING: u8 = b'U';
 const BINPUT: u8 = b'q';
 const APPEND: u8 = b'a';
 const SETITEMS: u8 = b'u';
+const SETITEM: u8 = b's';
 const MEMOIZE: u8 = 0x94;
 const GLOBAL: u8 = b'c';
 const EMPTY_TUPLE: u8 = b')';
@@ -136,6 +138,17 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                 r.pos += n;
                 stack.push(PVal::Str(String::from_utf8_lossy(s).into_owned()));
             }
+            BINSTRING => {
+                // 'U' BINSTRING (pickle protocol ≤1, u8 len): emitted by
+                // older Ren'Py picklers and by GarEx's writer for index
+                // keys; decode like the UNICODE variants.
+                let n = r.u8len()?;
+                let s = r.b.get(r.pos..r.pos + n).ok_or_else(|| {
+                    VnforgeError::parse(r.pos as u64, "string bytes", "EOF")
+                })?;
+                r.pos += n;
+                stack.push(PVal::Str(String::from_utf8_lossy(s).into_owned()));
+            }
             // BININT1/BININT2/BININT (Ren'Py writes XORed offsets as
             // pickled ints via `int` put through BININT family).
             TUPLE => {
@@ -208,6 +221,32 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
             }
             EMPTY_TUPLE => {
                 stack.push(PVal::Tuple(Vec::new()));
+            }
+            SETITEM => {
+                // 's' SETITEM (protocol ≤1): pop value, key; insert into
+                // the dict below them. GarEx's writer uses this shape.
+                let value = stack.pop().ok_or_else(|| {
+                    VnforgeError::parse(r.pos as u64, "value", "SETITEM without operands")
+                })?;
+                let key = stack.pop().ok_or_else(|| {
+                    VnforgeError::parse(r.pos as u64, "key", "SETITEM without operands")
+                })?;
+                let dict = stack.pop().ok_or_else(|| {
+                    VnforgeError::parse(r.pos as u64, "dict on stack", "SETITEM without dict")
+                })?;
+                match (dict, key, value) {
+                    (PVal::Dict(mut map), PVal::Str(k), v) => {
+                        map.insert(k, v);
+                        stack.push(PVal::Dict(map));
+                    }
+                    _ => {
+                        return Err(VnforgeError::parse(
+                            r.pos as u64,
+                            "dict/str key on stack",
+                            "SETITEM onto non-dict or non-str key",
+                        ));
+                    }
+                }
             }
             REDUCE => {
                 // GLOBAL(...) + args -> bytes(...): value is opaque here;
@@ -463,8 +502,11 @@ fn parse_rpa(data: Vec<u8>) -> Result<(u64, u64, RpaIndex)> {
             let (PVal::Int(off), PVal::Int(dl)) = (&t[0], &t[1]) else {
                 return Err(VnforgeError::engine("renpy", "tuple members are not ints"));
             };
+            // 3-tuples store the prefix either as bytes (BINBYTES) or as a
+            // short string (GarEx's writer, Ren'Py ≥ some versions).
             let prefix = match t.get(2) {
                 Some(PVal::Bytes(b)) => b.clone(),
+                Some(PVal::Str(s)) => s.as_bytes().to_vec(),
                 _ => Vec::new(),
             };
             entries.push(IndexEntry {
@@ -519,8 +561,12 @@ impl EngineAdapter for RenpyAdapter {
                 let mut bytes = Vec::new();
                 for e in entries.iter() {
                     bytes.extend_from_slice(&e.prefix);
+                    // dlen counts the whole entry in the Ren'Py convention
+                    // (and GarEx's writer); the on-disk body excludes the
+                    // prefix stored inside the pickle.
+                    let seg_len = e.dlen.saturating_sub(e.prefix.len() as u64) as usize;
                     let start = e.offset as usize;
-                    let end = start.checked_add(e.dlen as usize).ok_or_else(|| {
+                    let end = start.checked_add(seg_len).ok_or_else(|| {
                         VnforgeError::engine("renpy", "entry length overflow")
                     })?;
                     let stored = data.get(start..end).ok_or_else(|| {
@@ -558,8 +604,9 @@ impl EngineAdapter for RenpyAdapter {
             let mut bytes = Vec::new();
             for e in entries.iter() {
                 bytes.extend_from_slice(&e.prefix);
+                let seg_len = e.dlen.saturating_sub(e.prefix.len() as u64) as usize;
                 let start = e.offset as usize;
-                let end = start + e.dlen as usize;
+                let end = start + seg_len;
                 if let Some(stored) = data.get(start..end) {
                     bytes.extend_from_slice(stored);
                 }
@@ -595,8 +642,9 @@ impl EngineAdapter for RenpyAdapter {
             let mut bytes = Vec::new();
             for e in entries.iter() {
                 bytes.extend_from_slice(&e.prefix);
+                let seg_len = e.dlen.saturating_sub(e.prefix.len() as u64) as usize;
                 let start = e.offset as usize;
-                let end = start + e.dlen as usize;
+                let end = start + seg_len;
                 let stored = data.get(start..end).ok_or_else(|| {
                     VnforgeError::parse(e.offset, "entry within file", "out of bounds")
                 })?;
