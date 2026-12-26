@@ -1,0 +1,31 @@
+[package]
+name = "vnforge-cli"
+description = "vnforge command line binary"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "vnforge"
+path = "src/main.rs"
+
+[dependencies]
+vnforge-core = { path = "../vnforge-core" }
+vnforge-engines = { path = "../vnforge-engines" }
+clap.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+default = ["kirikiri", "renpy", "yuris"]
+kirikiri = ["vnforge-engines/kirikiri"]
+renpy = ["vnforge-engines/renpy"]
+yuris = ["vnforge-engines/yuris"]

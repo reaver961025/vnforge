@@ -1,0 +1,50 @@
+# vnforge — Cargo workspace
+#
+# Architecture inspired by akaibu (https://github.com/Forlos/akaibu):
+# a core library crate, a CLI frontend crate and (planned) a GUI frontend,
+# all inside one workspace so adapters, core and frontends share one
+# dependency graph and lockfile.
+#
+# VNTools-rs (https://github.com/Yamato6/VNTools-rs) additionally showed the
+# value of keeping engine-specific logic out of shared code: there, each
+# engine is its own crate; here we keep one engines crate with one module per
+# engine behind cargo features, which gives the same isolation with less
+# boilerplate for the MVP.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/vnforge-core",
+    "crates/vnforge-engines",
+    "crates/vnforge-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+repository = "https://github.com/reaver961025/vnforge"
+authors = ["vnforge contributors"]
+
+[workspace.dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+encoding_rs = "0.8"
+rayon = "1.10"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+adler = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Security policy (spec: no `unsafe` in core or adapters without documented
+# justification). Mirrors VNTools-rs, which sets `unsafe_code = "forbid"` at
+# the workspace level.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

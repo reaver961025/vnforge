@@ -1,0 +1,44 @@
+//! # vnforge-engines
+//!
+//! One module per engine, feature-gated so users can compile only what they
+//! need (`--features kirikiri,renpy`). This mirrors the isolation VNTools-rs
+//! achieves with one crate per engine (overflow-lpp, topcat-tcd3, ...),
+//! while sharing the `vnforge-core` traits akaibu-style.
+//!
+//! Engine-specific crypto lives *only* here: the YPF name-scramble tables
+//! are data inside the `yuris` module; if a future engine needs Blowfish or
+//! RC4, that dependency will be an optional feature of *this* crate, never
+//! of `vnforge-core` (the "golden rule" from the spec).
+
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "kirikiri")]
+pub mod kirikiri;
+#[cfg(feature = "renpy")]
+pub mod renpy;
+#[cfg(feature = "yuris")]
+pub mod yuris;
+
+use std::sync::Arc;
+
+/// Registry with every feature-enabled adapter. This is what the CLI (and a
+/// future GUI) consumes; adding an engine means adding a module + one line
+/// here, with zero changes to `vnforge-core`.
+pub fn default_registry() -> vnforge_core::Registry {
+    let builder = vnforge_core::RegistryBuilder::new();
+    #[allow(unused_mut)]
+    let mut builder = builder;
+    #[cfg(feature = "kirikiri")]
+    {
+        builder = builder.register(Arc::new(kirikiri::KirikiriAdapter));
+    }
+    #[cfg(feature = "renpy")]
+    {
+        builder = builder.register(Arc::new(renpy::RenpyAdapter));
+    }
+    #[cfg(feature = "yuris")]
+    {
+        builder = builder.register(Arc::new(yuris::YurisAdapter));
+    }
+    builder.build()
+}

@@ -1,0 +1,29 @@
+[package]
+name = "vnforge-engines"
+description = "Engine adapters for vnforge (feature-gated per engine)"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["kirikiri", "renpy", "yuris"]
+kirikiri = []
+renpy = []
+yuris = []
+
+[dependencies]
+vnforge-core = { path = "../vnforge-core" }
+flate2.workspace = true
+adler.workspace = true
+encoding_rs.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
