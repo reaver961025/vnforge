@@ -207,7 +207,7 @@ def gen_majiro():
     names = bytearray()
     for name, data in files:
         names += name + b"\x00"
-    names_offset = 0x1c + (count + 1) * 8   # hash+offset pairs + terminator
+    names_offset = 0x1c + (count + 1) * 12  # v2 records: hash+offset+size each
     data_offset = names_offset + len(names)
     # sort by crc32 hash (per Create)
     entries = []

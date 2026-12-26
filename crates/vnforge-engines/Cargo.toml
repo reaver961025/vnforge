@@ -9,12 +9,13 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = ["kirikiri", "renpy", "yuris", "nscripter", "artemis"]
+default = ["kirikiri", "renpy", "yuris", "nscripter", "artemis", "majiro"]
 kirikiri = []
 renpy = []
 yuris = []
 nscripter = []
 artemis = []
+majiro = []
 
 [dependencies]
 vnforge-core = { path = "../vnforge-core" }
