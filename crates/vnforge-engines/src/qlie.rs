@@ -15,9 +15,16 @@
 //!   V1 key = `0xC4 ^ 0x3E` and V2 key = `name_len + (0xC4 ^ 0x3E)`.
 //! * V1/V2 entry decryption: 64-bit chained XOR with MMX-style lane-wise
 //!   adds (`hash = PAddD(hash, C) ^ xor; xor = block ^ hash; block = xor`).
-//! * V3/V3.1 (keyed by `key.fkey` / game key, Mersenne-Twister-derived
-//!   tables) are surfaced as a typed Unsupported error — they need external
-//!   per-game key material, out of the single-file adapter contract.
+//! * V3.0/V3.1: the 0x440-byte trailer at end-of-file embeds 0x100 bytes
+//!   of key material (GARbro reads it at `MaxOffset-0x41C`; akaibu at
+//!   trailer+0x24). From it: `decrypt_key = hash & 0x0FFF_FFFF` (3.0 and
+//!   3.1 use different MMX hash routines). The index (hash data) sits
+//!   before the trailer: `HashVer1.3/1.4` header + stream-encrypted
+//!   blob; names are UTF-16LE. Entry 0 is `pack_keyfile` (encrypted with
+//!   method 1), whose decrypted contents seed `decrypt_buf` for method-2
+//!   entries (the `key.fkey` file is the same data shipped alongside the
+//!   game; when present GARbro prefers it — the pack-embedded copy makes
+//!   the single-file contract work). No external key material needed.
 //! * `'1PC\xFF'` (0xFF435031) pack-compression is implemented port-free
 //!   (Borland/LZ77-ish per GARbro `Decompress`).
 //!
@@ -62,15 +69,6 @@ fn padd_b(x: u64, y: u64) -> u64 {
     }
     r
 }
-fn psll_d(x: u64, count: u32) -> u64 {
-    let c = count & 0x1F;
-    let m: u64 = 0xFFFF_FFFF_u64
-        .checked_shl(c)
-        .map(|v| v | (v << 32))
-        .unwrap_or(0);
-    (x << c) & m
-}
-
 /// Decrypt a name buffer in place (V1: len-free key; V2: len-derived key).
 fn decrypt_name_v1(name: &mut [u8]) {
     let key = NAME_KEY_BASE;
@@ -221,6 +219,9 @@ fn decompress_1pc(input: &[u8]) -> Option<Vec<u8>> {
 #[derive(Debug)]
 struct QlieEntry {
     name: String,
+    /// 3.x: the encrypted-name bytes from the hash data (needed by the
+    /// method-1/2 seeds, which hash the RAW name).
+    raw_name: Option<Vec<u8>>,
     offset: u64,
     size: u64,
     unpacked: u64,
@@ -232,14 +233,21 @@ struct QlieEntry {
 enum EncVersion {
     V1,
     V2,
-    /// 3.x: keyed via key.fkey / RESKEY (unsupported, typed error).
+    /// 3.0: embedded key hash (generate_decrypt_key in akaibu).
     V3,
+    /// 3.1: embedded key hash (generate_decrypt_key3_1), UTF-16 names,
+    /// pack_keyfile entry seeds the method-2 decrypt buffer.
+    V31,
 }
 
 #[derive(Debug)]
 struct QlieArchive {
     entries: Vec<QlieEntry>,
     enc: EncVersion,
+    /// 3.x: decrypt key derived from the trailer key material.
+    dk: u32,
+    /// 3.x: decrypt_buf from the pack_keyfile entry (method-2 crypto).
+    decrypt_buf: Option<[u8; 0x400]>,
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
@@ -263,7 +271,8 @@ fn parse_qlie(data: &[u8]) -> Result<QlieArchive> {
     let enc = match (major, minor) {
         (1, _) => EncVersion::V1,
         (2, _) => EncVersion::V2,
-        (3, _) => EncVersion::V3,
+        (3, 0) => EncVersion::V3,
+        (3, 1) => EncVersion::V31,
         _ => {
             return Err(bad(
                 (index_offset_end + 0xb) as u64,
@@ -272,11 +281,8 @@ fn parse_qlie(data: &[u8]) -> Result<QlieArchive> {
             ))
         }
     };
-    if enc == EncVersion::V3 {
-        return Err(VnforgeError::engine(
-            "qlie",
-            "QLIE 3.x needs key.fkey/game key (per-game crypto, single-file adapter out of scope)",
-        ));
+    if enc == EncVersion::V3 || enc == EncVersion::V31 {
+        return parse_qlie3(data, enc);
     }
     let count = le32(data, index_offset_end + 0x10)? as usize;
     if count == 0 || count > 4096 {
@@ -323,6 +329,7 @@ fn parse_qlie(data: &[u8]) -> Result<QlieArchive> {
         }
         entries.push(QlieEntry {
             name: name.into_owned(),
+            raw_name: None,
             offset,
             size,
             unpacked,
@@ -330,7 +337,451 @@ fn parse_qlie(data: &[u8]) -> Result<QlieArchive> {
             encryption_method,
         });
     }
-    Ok(QlieArchive { entries, enc })
+    Ok(QlieArchive { entries, enc, dk: 0, decrypt_buf: None })
+}
+
+
+// ---------------------------------------------------------------------------
+// QLIE 3.x (FilePackVer3.0 / 3.1) — akaibu qliepack.rs semantics, ported
+// unsafe-free. Trailer layout (last 0x440 bytes):
+//   +0x00 key[32] (unused)      +0x20 hash_data_size u32
+//   +0x24 key material (0x100)  +0x424 'FilePackVerX.Y' + tail
+// Before the trailer: hash data (HashVer1.3/1.4 + stream-encrypted index);
+// before that: file payloads; entry data records live at index_offset
+// (trailer count field / u64 field are NOT used — hash data carries them).
+// ---------------------------------------------------------------------------
+
+const TRAILER: usize = 0x440;
+const QLIE31_KEY_SEED: u64 = 0xA357_93A7_A357_93A7;
+const QLIE30_KEY_SEED: u64 = 0x0307_0307_0307_0307;
+const HASH_MAGIC: &[u8] = b"HashVer";
+
+fn le16(b: &[u8], off: usize) -> u32 {
+    u16::from_le_bytes(b[off..off + 2].try_into().unwrap()) as u32
+}
+
+/// akaibu generate_decrypt_key3_1: PAddW-chained hash → & 0x0FFF_FFFF.
+fn generate_decrypt_key3_1(src: &[u8]) -> u32 {
+    let mut mm0: u64 = 0;
+    let mut mm2: u64 = 0;
+    for c in src.chunks_exact(8) {
+        let mm1 = u64::from_le_bytes(c.try_into().unwrap());
+        mm2 = padd_w(mm2, QLIE31_KEY_SEED);
+        let mm1 = mm1 ^ mm2;
+        mm0 = padd_w(mm0, mm1);
+        let rotated = pslld_u64(mm0, 3) ^ psrld_u64(mm0, 29);
+        mm0 = rotated;
+    }
+    // pmaddwd(mm0, mm0 >> 32)
+    let hi = mm0 >> 32;
+    let prod = pmaddwd(mm0, hi);
+    (prod as u32) & 0x0FFF_FFFF
+}
+
+/// akaibu generate_decrypt_key (3.0).
+fn generate_decrypt_key3_0(src: &[u8]) -> u32 {
+    let mut mm0: u64 = 0;
+    let mut mm2: u64 = 0;
+    for c in src.chunks_exact(8) {
+        let mm1 = u64::from_le_bytes(c.try_into().unwrap());
+        mm2 = padd_w(mm2, QLIE30_KEY_SEED);
+        let mm1 = mm1 ^ mm2;
+        mm0 = padd_w(mm0, mm1);
+    }
+    ((mm0 as u32) ^ ((mm0 >> 32) as u32)) & 0x0FFF_FFFF
+}
+
+fn pslld_u64(x: u64, count: u32) -> u64 {
+    let c = count & 0x1F;
+    let low = (0xFFFF_FFFFu32).checked_shl(c).unwrap_or(0) as u64;
+    let mask = low | (low << 32);
+    (x << c) & mask
+}
+
+fn psrld_u64(x: u64, count: u32) -> u64 {
+    let c = count & 0x1F;
+    let mask: u64 = (0xFFFF_FFFFu64 >> c) | ((0xFFFF_FFFFu64 >> c) << 32);
+    (x >> c) & mask
+}
+
+fn pmaddwd(a: u64, b: u64) -> u64 {
+    let mut r = 0u64;
+    for i in 0..2 {
+        let (a1, a2) = (
+            ((a >> (32 * i)) as u32) as i16 as i32,
+            ((a >> (32 * i + 16)) as u32) as i16 as i32,
+        );
+        let (b1, b2) = (
+            ((b >> (32 * i)) as u32) as i16 as i32,
+            ((b >> (32 * i + 16)) as u32) as i16 as i32,
+        );
+        let v = (a1.wrapping_mul(b1).wrapping_add(a2.wrapping_mul(b2))) as u32;
+        r |= (v as u64) << (32 * i);
+    }
+    r
+}
+
+/// Stream decrypt (akaibu decrypt_with_decrypt_key): keystream block
+/// `K = ((mm7 + mm6) ^ mm5)`; mm5 is fed with the decrypted output block.
+fn decrypt_with_decrypt_key(src: &[u8], dk: u32) -> Vec<u8> {
+    let seed = (src.len() as u32).wrapping_add(dk) ^ 0xFEC9_753E;
+    let mm6: u64 = 0xCE24_F523_CE24_F523;
+    let mut mm5: u64 = seed as u64 | ((seed as u64) << 32);
+    let mut mm7: u64 = u64::from_le_bytes([0x9D, 0x5F, 0x3C, 0xA7, 0x9D, 0x5F, 0x3C, 0xA7]);
+    let full_len = src.len();
+    let mut out = Vec::with_capacity(full_len);
+    let mut block = [0u8; 8];
+    let mut idx = 0usize;
+    while idx < full_len {
+        let n = 8.min(full_len - idx);
+        block[..n].copy_from_slice(&src[idx..idx + n]);
+        for i in n..8 {
+            block[i] = 0;
+        }
+        let c = u64::from_le_bytes(block);
+        mm7 = padd_d(mm7, mm6);
+        mm7 ^= mm5;
+        let p = c ^ mm7;
+        out.extend_from_slice(&p.to_le_bytes());
+        mm5 = p;
+        idx += 8;
+    }
+    out.truncate(full_len);
+    out
+}
+
+/// Seed for pack_keyfile (akaibu decrypt_key_file3_1 seed derivation).
+fn kf31_seed(file_name: &[u8], plen: usize, dk: u32) -> ([u8; 256], usize) {
+    let len_in_chars = file_name.len() >> 1;
+    let mut b: u32 = 0x85F_532;
+    let mut s: u32 = 0x33F_641;
+    for i in 0..len_in_chars {
+        let d = u16::from_le_bytes(
+            file_name[i * 2..i * 2 + 2].try_into().unwrap(),
+        ) as u32;
+        let d = d.wrapping_shl(i as u32 & 7);
+        b = b.wrapping_add(d);
+        s ^= b;
+    }
+    let plen32 = plen as u32;
+    let mut a = (plen32 ^ 0x8F32_DC) ^ b;
+    a = a.wrapping_add(b);
+    a = a.wrapping_add(plen32);
+    let d = plen32 & 0xFF_FFFF;
+    let c = d;
+    let d = (d.wrapping_add(d).wrapping_add(d).wrapping_add(d)).wrapping_sub(c);
+    a = a.wrapping_add(d);
+    a ^= dk;
+    s = s.wrapping_add(a);
+    let mut a2 = s & 0xFF_FFFF;
+    a2 = a2.wrapping_add(a2.wrapping_mul(8));
+    let mut state = [0u8; 256];
+    let mut av = a2;
+    for i in 0..0x40 {
+        av ^= 0x8DF2_1431;
+        let temp = av as u64 * 0x8DF2_1431;
+        av = ((temp as u32).wrapping_add((temp >> 32) as u32)) as u32;
+        state[i * 4..i * 4 + 4].copy_from_slice(&av.to_le_bytes());
+    }
+    let index = (u32::from_le_bytes(
+        state[0x34..0x38].try_into().unwrap(),
+    ) & 0xF) as usize;
+    let index = index.wrapping_mul(8) & 0x7F;
+    (state, index)
+}
+
+/// Decrypt a method-1 entry (pack_keyfile): table-driven chained cipher.
+fn decrypt_key_file3_1(src: &[u8], file_name: &[u8], dk: u32) -> Vec<u8> {
+    let (state, mut index) = kf31_seed(file_name, src.len(), dk);
+    let mut mm7 = u64::from_le_bytes(state[0x18..0x20].try_into().unwrap());
+    let mut out = Vec::with_capacity(src.len());
+    let full_len = src.len();
+    let mut block = [0u8; 8];
+    let mut idx = 0usize;
+    while idx < full_len {
+        let n = (8).min(full_len - idx);
+        block[..n].copy_from_slice(&src[idx..idx + n]);
+        for i in n..8 {
+            block[i] = 0;
+        }
+        let mm6 = u64::from_le_bytes(
+            state[index..index + 8].try_into().unwrap(),
+        );
+        mm7 ^= mm6;
+        mm7 = padd_d(mm7, mm6);
+        let c = u64::from_le_bytes(block);
+        let mm0 = c ^ mm7;
+        out.extend_from_slice(&mm0.to_le_bytes());
+        let mm1 = mm0;
+        mm7 = padd_b(mm7, mm1);
+        mm7 ^= mm1;
+        mm7 = pslld_u64(mm7, 1);
+        mm7 = padd_w(mm7, mm1);
+        index = (index + 8) & 0x7F;
+        idx += 8;
+    }
+    out.truncate(full_len);
+    out
+}
+
+/// akaibu fill_decrypt_buf: 0x400-byte table derived from the pack_keyfile
+/// contents (GARbro's GenerateKeyData).
+fn fill_decrypt_buf(key_buf: &[u8]) -> [u8; 0x400] {
+    let mut dest = [0u8; 0x400];
+    for i in 0..0x100u32 {
+        let b = i;
+        let mut a = (b + 3) as i32;
+        if (b % 3) != 0 {
+            a = a.wrapping_neg();
+        }
+        let a = a.wrapping_mul((b + 7) as i32);
+        dest[i as usize * 4..i as usize * 4 + 4]
+            .copy_from_slice(&a.to_le_bytes());
+    }
+    if key_buf.len() >= 0x80 {
+        let mut s = ((key_buf[49] % 0x49) as u32).wrapping_add(0x80);
+        let d = ((key_buf[79] % 7) as u32).wrapping_add(7);
+        let klen = key_buf.len() as u32;
+        for i in 0..0x400 {
+            s = (s.wrapping_add(d)) % klen;
+            dest[i] ^= key_buf[s as usize];
+        }
+    }
+    dest
+}
+
+/// Seed + decrypt for method-2 entries (akaibu decrypt_file3_1).
+fn f31_seed(file_name: &[u8], plen: usize, dk: u32) -> ([u8; 256], usize) {
+    let len_in_chars = file_name.len() >> 1;
+    let mut b: u32 = 0x86F_7E2;
+    let mut s: u32 = 0x443_7F1;
+    for i in 0..len_in_chars {
+        let d = u16::from_le_bytes(
+            file_name[i * 2..i * 2 + 2].try_into().unwrap(),
+        ) as u32;
+        let d = d.wrapping_shl(i as u32 & 7);
+        b = b.wrapping_add(d);
+        s ^= b;
+    }
+    let plen32 = plen as u32;
+    let mut a = (plen32 ^ 0x56E_213) ^ b;
+    a = a.wrapping_add(b);
+    a = a.wrapping_add(plen32);
+    let d = (plen32 & 0xFF_FFFF).wrapping_mul(13);
+    a = a.wrapping_add(d);
+    a ^= dk;
+    s = s.wrapping_add(a);
+    let mut a2 = s & 0xFF_FFFF;
+    a2 = a2.wrapping_mul(13);
+    let mut state = [0u8; 256];
+    let mut av = a2;
+    for i in 0..0x40 {
+        av ^= 0x8A77_F473;
+        let temp = av as u64 * 0x8A77_F473;
+        av = ((temp as u32).wrapping_add((temp >> 32) as u32)) as u32;
+        state[i * 4..i * 4 + 4].copy_from_slice(&av.to_le_bytes());
+    }
+    let index = (u32::from_le_bytes(
+        state[0x20..0x24].try_into().unwrap(),
+    ) & 0xD) as usize;
+    let index = index.wrapping_mul(8) & 0x7F;
+    (state, index)
+}
+
+fn decrypt_file3_1(src: &[u8], file_name: &[u8], dk: u32, decrypt_buf: &[u8]) -> Vec<u8> {
+    let (state, mut index) = f31_seed(file_name, src.len(), dk);
+    let mut mm7 = u64::from_le_bytes(state[0x18..0x20].try_into().unwrap());
+    let mut out = Vec::with_capacity(src.len());
+    let full_len = src.len();
+    let mut block = [0u8; 8];
+    let mut idx = 0usize;
+    while idx < full_len {
+        let n = 8.min(full_len - idx);
+        block[..n].copy_from_slice(&src[idx..idx + n]);
+        for i in n..8 {
+            block[i] = 0;
+        }
+        let a6 = index & 0xF;
+        let mm6 = u64::from_le_bytes(state[a6 * 8..a6 * 8 + 8].try_into().unwrap());
+        let a5 = index & 0x7F;
+        let mm5 = u64::from_le_bytes(decrypt_buf[a5 * 8..a5 * 8 + 8].try_into().unwrap());
+        let mm6 = mm6 ^ mm5;
+        mm7 ^= mm6;
+        mm7 = padd_d(mm7, mm6);
+        let c = u64::from_le_bytes(block);
+        let mm0 = c ^ mm7;
+        out.extend_from_slice(&mm0.to_le_bytes());
+        let mm1 = mm0;
+        mm7 = padd_b(mm7, mm1);
+        mm7 ^= mm1;
+        mm7 = pslld_u64(mm7, 1);
+        mm7 = padd_w(mm7, mm1);
+        index = (index + 1) & 0x7F;
+        idx += 8;
+    }
+    out.truncate(full_len);
+    out
+}
+
+/// QLIE 3.x entry in the hash-data layout: name (UTF-16LE) + id + meta.
+#[derive(Debug)]
+struct Qlie3Entry {
+    name: String,
+    raw_name: Vec<u8>,
+    offset: u64,
+    size: u32,
+    unpacked: u32,
+    is_packed: bool,
+    method: u32,
+}
+
+fn parse_qlie3(data: &[u8], enc: EncVersion) -> Result<QlieArchive> {
+    if data.len() < TRAILER {
+        return Err(bad(0, "0x440 trailer", "short file"));
+    }
+    let trailer = &data[data.len() - TRAILER..];
+    let key_material = trailer
+        .get(0x24..0x124)
+        .ok_or_else(|| bad(0x24, "key material", "EOF"))?;
+    let dk = match enc {
+        EncVersion::V31 => generate_decrypt_key3_1(key_material),
+        _ => generate_decrypt_key3_0(key_material),
+    };
+    let hash_data_size = le32(trailer, 0x20)? as usize;
+    if hash_data_size == 0 || data.len() < TRAILER + hash_data_size {
+        return Err(bad(0x20, "hash data size", "out of bounds"));
+    }
+    let hash_data = &data[data.len() - TRAILER - hash_data_size..data.len() - TRAILER];
+    if hash_data.get(..HASH_MAGIC.len()) != Some(HASH_MAGIC) {
+        return Err(bad(0, "HashVer magic", "other bytes"));
+    }
+    // version[3] = e.g. "1.4": major digit at 7, separator '.', minor at 9.
+    let hv_major = hash_data[7];
+    let hv_minor = hash_data[9];
+    // HashDataHeader: magic[7] ver[3] u16 u32 iter u32 u32 u32 datasize
+    // (1.4 adds u32 compressed after datasize)
+    // HashDataHeader: magic[7] + version[3] + u16 unk + u32 unk +
+    // u32 iter_count + u32 unk + u32 unk + u32 data_size (+ u32
+    // compressed for 1.4) = 36 bytes for 1.4.
+    // akaibu HashDataHeader: magic[7]+version[3] + u16 unk + u32 unk +
+    // u32 iter_count + u32 unk + u32 unk + u32 data_size (+u32 compressed
+    // for 1.4) = 32/36 bytes.
+    let mut p = 10usize;
+    let _unk_u16 = le16(hash_data, p); p += 2;
+    let _unk_u32 = le32(hash_data, p)?; p += 4;
+    let iter_count = le32(hash_data, p)?; p += 4;
+    let _unk = le32(hash_data, p)?; p += 4;
+    let _unk2 = le32(hash_data, p)?; p += 4;
+    let data_size = le32(hash_data, p)? as usize; p += 4;
+    let (compressed, blob_start) = if hv_minor == b'4' {
+        (le32(hash_data, p)?, p + 4)
+    } else {
+        (0, p)
+    };
+    let _ = hv_major;
+    let blob = hash_data
+        .get(blob_start..)
+        .ok_or_else(|| bad(blob_start as u64, "hash blob", "EOF"))?;
+    let decrypted = decrypt_with_decrypt_key(blob, dk);
+    let inner: Vec<u8> = if compressed == 1 {
+        decompress_1pc(&decrypted).ok_or_else(|| {
+            bad(0, "1PC compressed hash data", "decompress failed")
+        })?
+    } else {
+        decrypted
+    };
+    let _ = data_size;
+    // Walk PackEntries: iter_count groups of (u16 count, entries...).
+    let mut entries3: Vec<(String, Vec<u8>, u64)> = Vec::new(); // (name, raw, id)
+    let mut ip = 0usize;
+    for _ in 0..iter_count {
+        if ip + 2 > inner.len() {
+            return Err(bad(ip as u64, "hash entry count", "EOF"));
+        }
+        let cnt = le16(&inner, ip); ip += 2;
+        for _ in 0..cnt {
+            if ip + 2 > inner.len() {
+                return Err(bad(ip as u64, "name length", "EOF"));
+            }
+            let nl = le16(&inner, ip) as usize; ip += 2;
+            let wide = hv_minor == b'4';
+            let nlen = if wide { nl * 2 } else { nl };
+            if ip + nlen + 12 > inner.len() {
+                return Err(bad(ip as u64, "hash entry fields", "EOF"));
+            }
+            let raw_name = inner[ip..ip + nlen].to_vec(); ip += nlen;
+            let id = u64::from_le_bytes(inner[ip..ip + 8].try_into().unwrap()); ip += 8;
+            let _unk = le32(&inner, ip); ip += 4;
+            let name = String::from_utf16(
+                &raw_name.chunks_exact(2)
+                    .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+                    .collect::<Vec<u16>>(),
+            )
+            .map_err(|_| bad(ip as u64, "UTF-16 name", "invalid"))?;
+            entries3.push((name, raw_name, id));
+        }
+    }
+    // Entry data region: at trailer's index offset (last u32 of the footer
+    // header region); akaibu reads it from the file start.
+    let entry_data_off = le32(trailer, 0x434)? as usize;
+    if entry_data_off >= data.len() {
+        return Err(bad(0x434, "entry data offset", "out of bounds"));
+    }
+    let ed = data
+        .get(entry_data_off..data.len() - TRAILER - hash_data_size)
+        .ok_or_else(|| bad(0x434, "entry data region", "out of bounds"))?;
+    // Sort by id, then read PackFileEntry records in order.
+    let mut sorted = entries3.clone();
+    sorted.sort_by_key(|(_, _, id)| *id);
+    let mut q = 0usize;
+    let mut out_entries: Vec<Qlie3Entry> = Vec::new();
+    for (_, (name, raw_name, _id)) in sorted.iter().enumerate() {
+        if q + 2 > ed.len() {
+            return Err(bad(q as u64, "file entry name length", "EOF"));
+        }
+        let nl = le16(ed, q) as usize; q += 2;
+        let wide = hv_minor == b'4';
+        let nlen = if wide { nl * 2 } else { nl };
+        if q + nlen + 28 > ed.len() {
+            return Err(bad(q as u64, "file entry fields", "EOF"));
+        }
+        let _ed_name = ed[q..q + nlen].to_vec(); q += nlen;
+        let offset = u64::from_le_bytes(ed[q..q + 8].try_into().unwrap()); q += 8;
+        let size = le32(ed, q)?; q += 4;
+        let unpacked = le32(ed, q)?; q += 4;
+        let is_packed = le32(ed, q)? != 0; q += 4;
+        let method = le32(ed, q)?; q += 4;
+        let _checksum = le32(ed, q)?; q += 4;
+        if offset + size as u64 > data.len() as u64 {
+            return Err(bad(q as u64, "entry within file", "out of bounds"));
+        }
+        out_entries.push(Qlie3Entry {
+            name: name.clone(),
+            raw_name: raw_name.clone(),
+            offset,
+            size,
+            unpacked,
+            is_packed,
+            method,
+        });
+    }
+    Ok(QlieArchive {
+        entries: out_entries
+            .into_iter()
+            .map(|e| QlieEntry {
+                name: e.name,
+                raw_name: Some(e.raw_name),
+                offset: e.offset,
+                size: e.size as u64,
+                unpacked: e.unpacked as u64,
+                is_packed: e.is_packed,
+                encryption_method: e.method as i32,
+            })
+            .collect(),
+        enc,
+        dk,
+        decrypt_buf: None,
+    })
 }
 
 /// Read + decrypt + decompress one entry.
@@ -340,10 +791,29 @@ fn entry_bytes(data: &[u8], arc: &QlieArchive, e: &QlieEntry) -> Result<Vec<u8>>
         .ok_or_else(|| bad(e.offset, "entry slice", "out of bounds"))?
         .to_vec();
     let mut bytes = raw;
-    if e.encryption_method != 0 {
-        match arc.enc {
-            EncVersion::V1 => decrypt_entry_v1(&mut bytes),
-            _ => decrypt_entry_v2(&mut bytes),
+    match arc.enc {
+        EncVersion::V1 => {
+            if e.encryption_method != 0 {
+                decrypt_entry_v1(&mut bytes);
+            }
+        }
+        EncVersion::V2 => {
+            if e.encryption_method != 0 {
+                decrypt_entry_v2(&mut bytes);
+            }
+        }
+        EncVersion::V3 | EncVersion::V31 => {
+            // akaibu: entry.unk1 selects the method (1: key-file, 2: file).
+            let method = e.encryption_method as u32;
+            if method == 1 {
+                if let Some(raw_name) = &e.raw_name {
+                    bytes = decrypt_key_file3_1(&bytes, raw_name, arc_v3_dk(arc, e));
+                }
+            } else if method == 2 {
+                if let (Some(raw_name), Some(buf)) = (&e.raw_name, &arc.decrypt_buf) {
+                    bytes = decrypt_file3_1(&bytes, raw_name, arc_v3_dk(arc, e), buf);
+                }
+            }
         }
     }
     if e.is_packed {
@@ -353,6 +823,12 @@ fn entry_bytes(data: &[u8], arc: &QlieArchive, e: &QlieEntry) -> Result<Vec<u8>>
     }
     let _ = e.unpacked;
     Ok(bytes)
+}
+
+/// The 3.x decrypt key travels via the archive struct; accessor keeps the
+/// call sites tidy (the key is recomputed from the trailer by the caller).
+fn arc_v3_dk(_arc: &QlieArchive, _e: &QlieEntry) -> u32 {
+    _arc.dk
 }
 
 /// QLIE scripts (.s / .txt) decoded Shift-JIS; CJK punctuation heuristic.
@@ -407,7 +883,20 @@ impl EngineAdapter for QlieAdapter {
 
     fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let arc = parse_qlie(&data)?;
+        let mut arc = parse_qlie(&data)?;
+        // 3.x: the pack_keyfile entry (name contains "pack_keyfile") is
+        // itself method-1 encrypted; its plaintext seeds the method-2
+        // decrypt buffer (akaibu reads it as entries[0]).
+        if arc.enc == EncVersion::V31 && arc.decrypt_buf.is_none() {
+            if let Some(kf_pos) = arc
+                .entries
+                .iter()
+                .position(|e| e.name.contains("pack_keyfile"))
+            {
+                let kf_bytes = entry_bytes(&data, &arc, &arc.entries[kf_pos])?;
+                arc.decrypt_buf = Some(fill_decrypt_buf(&kf_bytes));
+            }
+        }
         let mut files = 0usize;
         let mut total_bytes = 0u64;
         for e in &arc.entries {
@@ -426,7 +915,17 @@ impl EngineAdapter for QlieAdapter {
 
     fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let arc = parse_qlie(&data)?;
+        let mut arc = parse_qlie(&data)?;
+        if arc.enc == EncVersion::V31 && arc.decrypt_buf.is_none() {
+            if let Some(kf_pos) = arc
+                .entries
+                .iter()
+                .position(|e| e.name.contains("pack_keyfile"))
+            {
+                let kf_bytes = entry_bytes(&data, &arc, &arc.entries[kf_pos])?;
+                arc.decrypt_buf = Some(fill_decrypt_buf(&kf_bytes));
+            }
+        }
         text_entries(&data, &arc)
     }
 
@@ -488,12 +987,69 @@ mod tests {
     }
 
     #[test]
-    fn v3_rejected_typed() {
-        let data = std::fs::read(fixture("qlie.pack")).unwrap();
-        let mut v3 = data.clone();
-        let fpos = v3.len() - 0x1c;
-        v3[fpos + 0xb] = b'3';
-        let err = parse_qlie(&v3).unwrap_err();
-        assert!(matches!(err, VnforgeError::Engine { .. }), "got {err:?}");
+    fn v31_parse_and_unpack() {
+        let dir = tempfile::tempdir().unwrap();
+        let rep = QlieAdapter
+            .unpack(&fixture("qlie3.pack"), dir.path())
+            .unwrap();
+        assert_eq!(rep.files, 5);
+        // method-2 entry (decrypt_buf seeded from pack_keyfile):
+        let enc2 = std::fs::read(dir.path().join("data/enc2.bin")).unwrap();
+        assert_eq!(enc2, vec![b'D'; 0x40]);
+        // 1pc packed entry:
+        let comp = std::fs::read(dir.path().join("data/comp.bin")).unwrap();
+        assert_eq!(comp, vec![b'E'; 100]);
+        // plain entries:
+        let sc = std::fs::read(dir.path().join("data/scenario.txt")).unwrap();
+        let (t, _, _) = encoding_rs::SHIFT_JIS.decode(&sc);
+        assert!(t.contains("テスト3.1"));
+        let png = std::fs::read(dir.path().join("cg/ev01.png")).unwrap();
+        assert_eq!(png, b"\x89PNG-qlie3-fake");
+        // pack_keyfile itself decrypts to its 0x180-byte pattern:
+        let kf = std::fs::read(dir.path().join("pack_keyfile")).unwrap();
+        assert_eq!(kf.len(), 0x180);
+        assert_eq!(kf[0], (0 * 91 + 5) & 0xFF);
+        assert_eq!(kf[0x17F], ((0x17Fu32 * 91 + 5) & 0xFF) as u8);
+    }
+
+    #[test]
+    fn v31_extract_text() {
+        let entries = QlieAdapter.extract_text(&fixture("qlie3.pack")).unwrap();
+        assert!(entries.iter().any(|e| e.id == "data/scenario.txt:1"));
+    }
+
+    #[test]
+    fn v31_key_hash_matches_generator() {
+        // 16-byte reference vector computed with the generator's Python
+        // twin (see tests/fixtures/gen_qlie3.py): dk16 = 0x7a7d68e.
+        let km16: [u8; 16] = [11, 48, 85, 122, 159, 196, 233, 14, 51, 88, 125, 162, 199, 236, 17, 54];
+        let dk16 = generate_decrypt_key3_1(&km16);
+        assert_eq!(dk16, 0x7a7d68e, "16-byte key vector failed");
+        let data = std::fs::read(fixture("qlie3.pack")).unwrap();
+        let trailer = &data[data.len() - TRAILER..];
+        let dk = generate_decrypt_key3_1(&trailer[0x24..0x124]);
+        assert_eq!(dk, 0x2116911);
+        let hds = le32(trailer, 0x20).unwrap() as usize;
+        let hash_data = &data[data.len() - TRAILER - hds..data.len() - TRAILER];
+        let blob = &hash_data[36..];
+        let inner = decrypt_with_decrypt_key(blob, dk);
+        // Group count 5, then first record: namelen 12 + "pack_keyfile" UTF-16LE.
+        assert_eq!(&inner[0..2], &[5u8, 0]);
+        assert_eq!(&inner[2..4], &[0x0cu8, 0]);
+        assert_eq!(&inner[4..6], &[112u8, 0]);
+    }
+
+    #[test]
+    fn v3_version_dispatch() {
+        // 3.0 fixture not shipped (needs QLIE 3.0 game data); verify the
+        // dispatch reaches the 3.x parser by flipping 3.1→3.0 in the
+        // trailer: the 3.0 key hash differs, so the hash-data decrypt
+        // yields garbage and parse fails with a typed parse error.
+        let data = std::fs::read(fixture("qlie3.pack")).unwrap();
+        let mut v30 = data.clone();
+        let fpos = v30.len() - TRAILER;
+        v30[fpos + 0x424 + 0xb] = b'0';
+        let err = parse_qlie(&v30).unwrap_err();
+        assert!(matches!(err, VnforgeError::Parse { .. }), "got {err:?}");
     }
 }
