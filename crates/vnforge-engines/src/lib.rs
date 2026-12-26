@@ -14,12 +14,18 @@
 
 #[cfg(feature = "kirikiri")]
 pub mod kirikiri;
+#[cfg(feature = "kirikiri")]
+#[path = "kirikiri_crypto.rs"]
+mod kirikiri_crypto;
 #[cfg(feature = "renpy")]
 pub mod renpy;
 #[cfg(feature = "yuris")]
 pub mod yuris;
 #[cfg(feature = "nscripter")]
 pub mod nscripter;
+#[cfg(feature = "nscripter")]
+#[path = "nscripter_crypto.rs"]
+mod nscripter_crypto;
 #[cfg(feature = "artemis")]
 pub mod artemis;
 #[cfg(feature = "majiro")]

@@ -9,10 +9,13 @@
 //! offset) are what this adapter follows.
 //!
 //! Compression is zlib only (segment flag 1) or raw (0) — verified against
-//! krkr2, GARbro and arc_unpacker; there is no "rle" mode. Per-game
-//! encryption (the `0x80000000` protect flag) is NOT implemented: xp3-rs
-//! itself refuses proprietary encryption, and the spec forbids inventing
-//! formats — documented as a limitation instead.
+//! krkr2, GARbro and arc_unpacker; there is no "rle" mode. Per-game entry
+//! encryption (the `0x80000000` protect bit in the `info` chunk) is
+//! handled through the GARbro `ICrypt` port in `kirikiri_crypto.rs`:
+//! the scheme is selected via `VNFORGE_KIRIKIRI_CRYPT`; missing scheme
+//! surfaces as a typed Engine error. GARbro's per-title auto-detection
+//! (`KnownSchemes` game database) is not reproduced — users name the
+//! scheme explicitly instead.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -22,6 +25,10 @@ use rayon::prelude::*;
 use vnforge_core::{
     write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
     UnpackReport, VnforgeError,
+};
+
+use crate::kirikiri_crypto::{
+    decrypt_entry, scheme_from_env, EntryKey, SCHEMES,
 };
 
 /// 11 bytes, per krkr2 `XP3Mark1` + `XP3Mark2`.
@@ -291,6 +298,25 @@ fn file_bytes(arch: &Xp3Archive, file: &Xp3File) -> Result<Vec<u8>> {
             out.extend_from_slice(stored);
         }
     }
+    // Protected entries: apply the per-game scheme from the env var
+    // (GARbro ICrypt semantics — decrypt the decompressed stream).
+    if file.protect & 0x8000_0000 != 0 {
+        let scheme = match scheme_from_env() {
+            Some(s) if SCHEMES.contains(&s.as_str()) => s,
+            Some(s) => {
+                return Err(VnforgeError::engine(
+                    "kirikiri",
+                    format!(
+                        "unknown XP3 crypt scheme `{s}` (set \
+                         VNFORGE_KIRIKIRI_CRYPT to a supported name, see README)"
+                    ),
+                ));
+            }
+            None => return Err(crate::kirikiri_crypto::missing_scheme_error()),
+        };
+        let key = EntryKey { hash: file.checksum, name: file.name.clone() };
+        decrypt_entry(&scheme, &key, 0, &mut out)?;
+    }
     Ok(out)
 }
 
@@ -486,7 +512,26 @@ impl EngineAdapter for KirikiriAdapter {
                         seg.offset = new_offset;
                     }
                 } else {
-                    let stored = deflate(&new_bytes);
+                    // Protected entry: re-encrypt the patched plaintext
+                    // before deflating, so the rebuilt stream stays a valid
+                    // protected XP3 for the same game (the checksum field
+                    // keeps the plaintext's adler32, matching unpack).
+                    let payload = if f.protect & 0x8000_0000 != 0 {
+                        let scheme = scheme_from_env()
+                            .ok_or_else(crate::kirikiri_crypto::missing_scheme_error)?;
+                        let key = EntryKey { hash: f.checksum, name: f.name.clone() };
+                        let mut enc = new_bytes.clone();
+                        crate::kirikiri_crypto::encrypt_entry(
+                            if SCHEMES.contains(&scheme.as_str()) { scheme.as_str() } else { return Err(VnforgeError::engine("kirikiri", format!("unknown XP3 crypt scheme `{scheme}`"))) },
+                            &key,
+                            0,
+                            &mut enc,
+                        )?;
+                        enc
+                    } else {
+                        new_bytes.clone()
+                    };
+                    let stored = deflate(&payload);
                     let fm = &mut arch.files[idx];
                     fm.uncompressed_size = new_bytes.len() as u64;
                     fm.archive_size = stored.len() as u64;
@@ -623,5 +668,50 @@ mod tests {
         std::fs::write(&p, [0u8; 64]).unwrap();
         let err = KirikiriAdapter.unpack(&p, dir.path()).unwrap_err();
         assert!(err.to_string().contains("offset 0"), "error should name the offset: {err}");
+    }
+
+    // ----- protected entries (GARbro ICrypt port) -----
+    // env-var mutation is serialized into one test (cargo runs tests in
+    // parallel inside a binary; set/remove would race).
+
+    #[test]
+    fn protected_env_flow_all_states() {
+        // 1. missing scheme → typed Engine error naming the env var.
+        std::env::remove_var("VNFORGE_KIRIKIRI_CRYPT");
+        let err = KirikiriAdapter
+            .unpack(&fixture("kirikiri_protected.xp3"), tempfile::tempdir().unwrap().path())
+            .unwrap_err();
+        match &err {
+            VnforgeError::Engine { engine, message } => {
+                assert_eq!(*engine, "kirikiri");
+                assert!(message.contains("VNFORGE_KIRIKIRI_CRYPT"), "{message}");
+            }
+            other => panic!("expected Engine error, got {other:?}"),
+        }
+        // 2. unknown scheme name → typed Engine error.
+        std::env::set_var("VNFORGE_KIRIKIRI_CRYPT", "not-a-scheme");
+        let err = KirikiriAdapter
+            .unpack(&fixture("kirikiri_protected.xp3"), tempfile::tempdir().unwrap().path())
+            .unwrap_err();
+        assert!(matches!(err, VnforgeError::Engine { .. }), "got {err:?}");
+        // 3. correct scheme → decrypts and unpacks.
+        std::env::set_var("VNFORGE_KIRIKIRI_CRYPT", "hash");
+        let dir = tempfile::tempdir().unwrap();
+        let rep = KirikiriAdapter
+            .unpack(&fixture("kirikiri_protected.xp3"), dir.path())
+            .unwrap();
+        assert_eq!(rep.files, 2);
+        let raw = std::fs::read(dir.path().join("first.ks")).unwrap();
+        let (ks, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
+        assert!(ks.contains("こんにちは"), "decrypted script text: {ks:?}");
+        assert!(std::fs::read(dir.path().join("data/bg.png")).unwrap().len() == 128);
+        // 4. extract_text with the scheme set.
+        let entries = KirikiriAdapter.extract_text(&fixture("kirikiri_protected.xp3")).unwrap();
+        assert!(entries.iter().any(|e| e.id == "first.ks:2"));
+        // 5. plain fixtures are unaffected by the env var.
+        let dir2 = tempfile::tempdir().unwrap();
+        let rep2 = KirikiriAdapter.unpack(&fixture("kirikiri.xp3"), dir2.path()).unwrap();
+        assert_eq!(rep2.files, 3);
+        std::env::remove_var("VNFORGE_KIRIKIRI_CRYPT");
     }
 }

@@ -31,10 +31,10 @@ This project stands on the shoulders of these references (also cited inline in t
 
 | Engine | Container | unpack | repack | text | Notes |
 | --- | --- | --- | --- | --- | --- |
-| Kirikiri | `.xp3` | ✅ | ✅ (byte-identical with empty map; rebuild path rewrites index) | ✅ `.ks` (Shift-JIS) | v1 & v2 headers; zlib segments; adler32 verified; per-game encryption (protect flag 0x80000000) not implemented |
+| Kirikiri | `.xp3` | ✅ | ✅ (byte-identical with empty map; rebuild path rewrites index) | ✅ `.ks` (Shift-JIS) | v1 & v2 headers; zlib segments; adler32 verified; **encrypted entries (protect flag 0x80000000)**: 24 GARbro `ICrypt` schemes selected via `VNFORGE_KIRIKIRI_CRYPT` (see "Encrypted archives & external keys"), typed error if absent |
 | Ren'Py | `.rpa` | ✅ | ✅ (own pickle protocol-2 codec, XOR-correct offsets) | ✅ `.rpy` (UTF-8) | RPA-3.0; empty-translation repack is verbatim copy |
 | YU-RIS | `.ypf` | ✅ (v481 name table) | ❌ planned | ❌ planned | YBN string-pool semantics not publicly documented; documented limitation, not invented |
-| NScripter | `.nsa` | ✅ | ✅ (rebuild uncompressed, GARbro writer layout) | ✅ `0.ks` (Shift-JIS) | big-endian index; ONScripter LZSS (MSB-first, ring 256, len j+2); SPB/NBZ = typed Unsupported |
+| NScripter | `.nsa` | ✅ | ✅ (rebuild uncompressed, GARbro writer layout; **encrypted NSAs re-encrypt on repack**) | ✅ `0.ks` (Shift-JIS) | big-endian index; ONScripter LZSS (MSB-first, ring 256, len j+2); SPB/NBZ = typed Unsupported; **whole-file password encryption (GARbro `EncryptedStream.cs`)**: per-block (1 KiB) RC4-style keystream keyed by MD5‖SHA1 of the block number, HMAC-SHA512 with the game password from `VNFORGE_NSCRYPTER_KEY` |
 | Artemis | `.pfs` | ✅ | ✅ (re-derives SHA1 key from rebuilt index) | ✅ `.txt` (UTF-8/SJIS fallback) | pf2/pf6/pf8; data XOR = SHA1(index), per-entry restart; SCR `.s` blob text undocumented |
 | Majiro | `.arc` | ✅ | ✅ (GARbro writer: CRC32-sorted records) | ⚠️ plain `.txt`/`.s` only | `MajiroArcV1-3.000`; CRC32 name hashes; `.mjo` string pool undocumented — not guessed |
 | AdvHD | `.arc` | ✅ | ✅ | ⚠️ plain `.txt`/`.s` only | `BURIKO ARC20`, 0x80 entries; `bw  ` sound header (0x40) skipped like akaibu; `.ws2` per-game XOR out of scope |
@@ -43,6 +43,29 @@ This project stands on the shoulders of these references (also cited inline in t
 | QLIE | `.pack` | ✅ (V1/V2/V3.0/V3.1) | ⚠️ verbatim-only (GARbro CanWrite=false) | ⚠️ plain `.txt`/`.s` only | footer `FilePackVerX.Y`; V1/V2 name+entry XOR (MMX lanes); **V3.x: key material embedded in the 0x440 trailer** (researched via akaibu/GARbro — no external key.fkey needed), hash-data stream decrypt, `pack_keyfile` method-1/2 chains, `'1PC\xFF'` decompression |
 
 Detection: magic-number probe first (confidence 1.0); extension fallback (≤ 0.3). Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri`.
+
+## Encrypted archives & external keys
+
+Some games ship encrypted archives. vnforge implements every cipher whose
+algorithm is fully documented in public reference implementations
+(GARbro / akaibu / krkr2 / ONScripter); the per-game *key material* is not
+in the file, so it comes from environment variables. A missing or wrong
+key produces a typed engine error naming the variable — never a silent
+wrong decode.
+
+| Variable | Engine | What it unlocks |
+| --- | --- | --- |
+| `VNFORGE_NSCRYPTER_KEY` | NScripter | the NSA password (ASCII). Encrypted NSAs fail plain-index parse; the adapter retries through the GARbro `EncryptedViewStream` port (per-1 KiB-block RC4-style keystream, MD5‖SHA1-of-block-number HMAC-SHA512 key). Repack re-encrypts so the output stays valid for the same game. |
+| `VNFORGE_KIRIKIRI_CRYPT` | Kirikiri | the per-title scheme name for `protect`-flagged entries: `fate`, `hash`, `mizukake`, `flyingshine`, `okiba`, `dieselmine`, `damegane`, `nephrite`, `alteredpink`, `natsupochi`, `poringsoft`, `applique`, `sourire`, `hibiki`, `haikuo`, `exa`, `yuzu`, `highrunning`, `kiss`, `festival`, `pinpoint`, `hybrid`, `mado`, `akabei`. Ported from GARbro `CryptAlgorithms.cs`; almost all key off the entry's adler32 hash. |
+| `VNFORGE_CATSYSTEM_KEY` | CatSystem2 | the per-game hex u32 main key for the encrypted Frontwing INT variant (name cipher seed). |
+
+Still not implemented (deliberately — the algorithm is not public or the
+key material lives outside the archive): Kirikiri's CzCrypt AES family,
+Rhapsody/PuCa/Gensou/Smx schemes (need game-exe tables), AdvHD `.ws2`
+scenario XOR (per-game, not in GARbro/akaibu either — no reference to
+port), Willplus cg-BMP pixel XOR (needs the sibling `params.dat`, a second
+file, out of the single-file adapter contract). Each surfaces as a typed
+error or documented gap instead of being guessed at.
 
 ## Workspace layout
 
@@ -85,7 +108,7 @@ Plugins: static compilation with feature flags (`--features kirikiri,renpy`) for
 
 ```bash
 cargo build --release
-cargo test          # 60 tests across core/engines/cli
+cargo test          # 67 tests across core/engines/cli
 ./target/release/vnforge --help
 ```
 

@@ -20,9 +20,13 @@
 //!
 //! SAR (`.sar`) uses the same index layout without the compression byte
 //! (entry = name + offset u32 + size u32); this adapter reads NSA only.
-//! Encrypted NSAs (whole-file XOR with a password key) need the password;
-//! `probe` cannot distinguish them, so detection stays extension-based
-//! for `.nsa` until a magic byte layout is read.
+//!
+//! Encrypted NSAs (whole-file block cipher, GARbro `EncryptedStream.cs`)
+//! need the per-game password, supplied via `VNFORGE_NSCRYPTER_KEY`;
+//! when the plain index fails to parse on a `.nsa` input the adapter
+//! retries through the decrypting stream and surfaces a typed Engine
+//! error when the password is missing (same contract as encrypted
+//! CatSystem INT). Repack re-encrypts when the source was encrypted.
 
 use std::path::Path;
 
@@ -33,6 +37,8 @@ use vnforge_core::{
     UnpackReport, VnforgeError,
 };
 
+use crate::nscripter_crypto::{nsa_crypt, password_from_env};
+
 #[derive(Debug)]
 struct NsaEntry {
     name: String,
@@ -41,6 +47,39 @@ struct NsaEntry {
     offset: u64,
     size: u64,
     unpacked_size: u64,
+}
+
+/// Read the whole input, transparently decrypting encrypted NSAs.
+///
+/// Plain parse first (GARbro `TryOpen` cascade); on failure with a `.nsa`
+/// input, retry through the block-cipher stream using the
+/// `VNFORGE_NSCRYPTER_KEY` password. Returns `(plaintext, was_encrypted)`.
+fn load_nsa(input: &Path) -> Result<(Vec<u8>, bool)> {
+    let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+    if let Ok(index) = parse_nsa(&data) {
+        let _ = index;
+        return Ok((data, false));
+    }
+    let ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "nsa" {
+        // Not a parseable plain NSA and not a `.nsa` we could decrypt —
+        // report the original parse error.
+        return parse_nsa(&data).map(|_| (data, false));
+    }
+    let password = password_from_env()?;
+    let plain = nsa_crypt(&data, &password);
+    parse_nsa(&plain).map_err(|_e| {
+        VnforgeError::engine(
+            "nscripter",
+            "password did not decrypt the archive \
+             (VNFORGE_NSCRYPTER_KEY is wrong)",
+        )
+    })?;
+    Ok((plain, true))
 }
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -265,7 +304,7 @@ impl EngineAdapter for NscripterAdapter {
     }
 
     fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
-        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let (data, _enc) = load_nsa(input)?;
         let index = parse_nsa(&data)?;
         let mut files = 0usize;
         let mut total_bytes = 0u64;
@@ -284,14 +323,14 @@ impl EngineAdapter for NscripterAdapter {
     }
 
     fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
-        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let (data, _enc) = load_nsa(input)?;
         let index = parse_nsa(&data)?;
         text_entries(&data, &index)
     }
 
     fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
-        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        if translations.is_empty() {
+        let (data, encrypted) = load_nsa(input)?;
+        if translations.is_empty() && !encrypted {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
         }
@@ -332,6 +371,13 @@ impl EngineAdapter for NscripterAdapter {
         out.extend_from_slice(&(base_offset as u32).to_be_bytes());
         out.extend_from_slice(&out_index);
         out.extend_from_slice(&out_body);
+        // Encrypted source: re-encrypt the rebuilt plaintext (GARbro's
+        // writer never encrypts, but round-trip fidelity here wins: the
+        // output must stay a valid *encrypted* NSA for the same game).
+        if encrypted {
+            let password = password_from_env()?;
+            out = nsa_crypt(&out, &password);
+        }
         std::fs::write(output, out).map_err(|e| VnforgeError::io(output, e))?;
         Ok(())
     }
@@ -408,4 +454,87 @@ mod tests {
         let err = parse_nsa(&bad_data).unwrap_err();
         assert!(matches!(err, VnforgeError::Parse { .. }), "got: {err:?}");
     }
+
+    // ----- encrypted NSA (GARbro EncryptedStream.cs semantics) -----
+
+    fn set_key() {
+        std::env::set_var("VNFORGE_NSCRYPTER_KEY", "kogado-demo");
+    }
+
+    // ----- encrypted NSA (GARbro EncryptedStream.cs semantics) -----
+    // env-var mutation is serialized into one test (parallel tests would
+    // race the same process-global env).
+
+    #[test]
+    fn encrypted_flow_all_states() {
+        // 1. missing password → typed Engine error naming the env var.
+        std::env::remove_var("VNFORGE_NSCRYPTER_KEY");
+        let err = NscripterAdapter
+            .unpack(&fixture("nscripter_enc.nsa"), tempfile::tempdir().unwrap().path())
+            .unwrap_err();
+        match &err {
+            VnforgeError::Engine { engine, message } => {
+                assert_eq!(*engine, "nscripter");
+                assert!(message.contains("VNFORGE_NSCRYPTER_KEY"), "{message}");
+            }
+            other => panic!("expected Engine error, got {other:?}"),
+        }
+        // 2. wrong password → typed Engine error.
+        std::env::set_var("VNFORGE_NSCRYPTER_KEY", "wrong-password");
+        let err = NscripterAdapter
+            .unpack(&fixture("nscripter_enc.nsa"), tempfile::tempdir().unwrap().path())
+            .unwrap_err();
+        match &err {
+            VnforgeError::Engine { engine, message } => {
+                assert_eq!(*engine, "nscripter");
+                assert!(message.contains("wrong"), "{message}");
+            }
+            other => panic!("expected Engine error, got {other:?}"),
+        }
+        // 3. correct password → unpack decrypts all entries.
+        set_key();
+        let dir = tempfile::tempdir().unwrap();
+        let rep = NscripterAdapter
+            .unpack(&fixture("nscripter_enc.nsa"), dir.path())
+            .unwrap();
+        assert_eq!(rep.files, 3);
+        let ks = std::fs::read(dir.path().join("0.ks")).unwrap();
+        let (text, _, _) = encoding_rs::SHIFT_JIS.decode(&ks);
+        assert!(text.contains("secret line"));
+        let lz = std::fs::read(dir.path().join("lz.txt")).unwrap();
+        assert_eq!(lz.len(), 1500);
+        assert!(lz.iter().all(|&b| b == b'B'));
+        // 4. extract_text sees the decrypted scripts.
+        let entries = NscripterAdapter.extract_text(&fixture("nscripter_enc.nsa")).unwrap();
+        assert!(entries.iter().any(|e| e.id == "0.ks:1"));
+        // 5. repack with translations: output must be an encrypted NSA
+        //    that decrypts back with the same password and carries the text.
+        let mut map = TranslationMap::new();
+        map.insert("0.ks:1".into(), "linea secreta".into());
+        let out = dir.path().join("out.nsa");
+        NscripterAdapter
+            .repack(&fixture("nscripter_enc.nsa"), &map, &out)
+            .unwrap();
+        let raw = std::fs::read(&out).unwrap();
+        assert!(
+            parse_nsa(&raw).is_err(),
+            "repacked encrypted NSA must not parse as plaintext"
+        );
+        let rep = NscripterAdapter.unpack(&out, &dir.path().join("u2")).unwrap();
+        assert_eq!(rep.files, 3);
+        let body = std::fs::read(dir.path().join("u2/0.ks")).unwrap();
+        let (text2, _, _) = encoding_rs::SHIFT_JIS.decode(&body);
+        assert!(text2.contains("linea secreta"));
+        assert!(!text2.contains("secret line"));
+        // 6. plain fixture: env var set, but a plain NSA repacks plaintext.
+        let out_plain = dir.path().join("plain.nsa");
+        NscripterAdapter
+            .repack(&fixture("nscripter.nsa"), &TranslationMap::new(), &out_plain)
+            .unwrap();
+        let a = std::fs::read(fixture("nscripter.nsa")).unwrap();
+        let b = std::fs::read(out_plain).unwrap();
+        assert_eq!(a, b, "plain repack stays plaintext");
+        std::env::remove_var("VNFORGE_NSCRYPTER_KEY");
+    }
+
 }
