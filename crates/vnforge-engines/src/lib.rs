@@ -30,6 +30,8 @@ pub mod buriko;
 pub mod link6;
 #[cfg(feature = "catsystem")]
 pub mod catsystem;
+#[cfg(feature = "qlie")]
+pub mod qlie;
 
 use std::sync::Arc;
 
@@ -75,6 +77,10 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "catsystem")]
     {
         builder = builder.register(Arc::new(catsystem::CatsystemAdapter));
+    }
+    #[cfg(feature = "qlie")]
+    {
+        builder = builder.register(Arc::new(qlie::QlieAdapter));
     }
     builder.build()
 }
