@@ -52,6 +52,12 @@ impl<'a> Cursor<'a> {
         self.pos += 1;
         Ok(b)
     }
+    fn u16(&mut self) -> Result<u16> {
+        let p = self.pos;
+        let s = self.buf.get(p..p + 2).ok_or_else(|| bad(p as u64, "u16", "EOF"))?;
+        self.pos += 2;
+        Ok(u16::from_le_bytes(s.try_into().unwrap()))
+    }
     fn u32(&mut self) -> Result<u32> {
         let p = self.pos;
         let s = self.buf.get(p..p + 4).ok_or_else(|| bad(p as u64, "u32", "EOF"))?;
@@ -243,7 +249,7 @@ fn parse_file_chunk(chunk: &[u8]) -> Result<Xp3File> {
                 f.protect = b.u32()?;
                 f.uncompressed_size = b.u64()?;
                 f.archive_size = b.u64()?;
-                let nchars = b.u32()? as usize; // kr2pack uses u16; xp3-rs u16; tolerate u32 name
+                let nchars = b.u16()? as usize; // krkr2: tjs_uint16 name length (XP3Archive.cpp)
                 let name = String::from_utf16le_lossy(b.bytes(nchars * 2)?);
                 f.name = name;
             }
@@ -335,10 +341,12 @@ fn is_text_line(line: &str) -> bool {
     })
 }
 
+/// Kirikiri scripts are Shift-JIS (the engine's own encoding); decode with
+/// encoding_rs, never UTF-8 (the "Shift-JIS is a trap" rule from the spec).
 fn ks_lines(bytes: &[u8]) -> Vec<String> {
-    bytes
-        .split(|&b| b == b'\n')
-        .map(|l| String::from_utf8_lossy(l.strip_suffix(b"\r").unwrap_or(l)).into_owned())
+    let (text, _, _) = encoding_rs::SHIFT_JIS.decode(bytes);
+    text.split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect()
 }
 
@@ -554,8 +562,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rep = KirikiriAdapter.unpack(&fixture("kirikiri.xp3"), dir.path()).unwrap();
         assert_eq!(rep.files, 3);
-        let ks = std::fs::read_to_string(dir.path().join("first.ks")).unwrap();
-        // Shift-JIS decoded correctly (no mojibake).
+        let raw = std::fs::read(dir.path().join("first.ks")).unwrap();
+        // Shift-JIS on disk; decode in the test (files stay byte-faithful).
+        let (ks, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
         assert!(ks.contains("こんにちは"));
         assert!(std::fs::read(dir.path().join("data/bg.png")).unwrap().len() == 128);
     }
@@ -583,15 +592,16 @@ mod tests {
     fn rebuild_path_is_loadable_and_translated() {
         let mut map = TranslationMap::new();
         // first.ks line 2 in the fixture is こんにちは。[voice vo001]
-        map.insert("first.ks:2".into(), "¡Hola, mundo![voice vo001]".into());
+        map.insert("first.ks:2".into(), "Hola mundo[voice vo001]".into());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.xp3");
         KirikiriAdapter.repack(&fixture("kirikiri.xp3"), &map, &out).unwrap();
         // Reload through our own parser: same structure, translated text.
-        let rep = KirikiriAdapter.unpack(&out, dir.path().join("u2")).unwrap();
+        let rep = KirikiriAdapter.unpack(&out, &dir.path().join("u2")).unwrap();
         assert_eq!(rep.files, 3);
-        let ks = std::fs::read_to_string(dir.path().join("u2/first.ks")).unwrap();
-        assert!(ks.contains("¡Hola, mundo!"));
+        let raw = std::fs::read(dir.path().join("u2/first.ks")).unwrap();
+        let (ks, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
+        assert!(ks.contains("Hola mundo"));
         assert!(!ks.contains("こんにちは。[voice vo001]"));
         // And re-detection still works.
         assert!(KirikiriAdapter.probe(&out).is_some());

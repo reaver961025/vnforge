@@ -219,7 +219,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rep = YurisAdapter.unpack(&fixture("yuris.ypf"), dir.path()).unwrap();
         assert_eq!(rep.files, 2);
-        let ybn = std::fs::read_to_string(dir.path().join("scenario/first.ybn")).unwrap();
+        let raw = std::fs::read(dir.path().join("scenario/first.ybn")).unwrap();
+        let (ybn, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
         assert!(ybn.contains("こんにちは、世界。"));
     }
 

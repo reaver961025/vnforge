@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::{Detection, EngineAdapter, Result, VnforgeError};
+use crate::{Detection, EngineAdapter, EngineId, Result, VnforgeError};
 
 /// Registry of compiled-in adapters (feature-gated by the engines crate).
 pub struct Registry {
@@ -102,7 +102,8 @@ impl RegistryBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Detection, TextEntry, TranslationMap, UnpackReport};
+    use crate::{TextEntry, TranslationMap, UnpackReport};
+
 
     struct StubEngine(&'static str, f32);
     impl EngineAdapter for StubEngine {

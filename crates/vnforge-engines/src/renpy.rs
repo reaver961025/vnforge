@@ -22,6 +22,8 @@ use vnforge_core::{
 /// Every Ren'Py-built archive ships this key ("A fixed key minimizes
 /// difference between archive versions" — archiver.rpy).
 const RENPY_KEY: u64 = 0x42424242;
+/// Same key exposed as u32 for XOR at encode time.
+const RPA_KEY_FOR_ENCODE: u32 = 0x42424242;
 const RPA_MAGIC: &str = "RPA-3.0";
 
 #[derive(Debug, Clone)]
@@ -36,13 +38,6 @@ struct IndexEntry {
 
 /// name -> parts, in order (loader concatenates all parts).
 type RpaIndex = BTreeMap<String, Vec<IndexEntry>>;
-
-fn u64_le(b: &[u8], off: usize) -> Result<u64> {
-    let s = b.get(off..off + 8).ok_or_else(|| {
-        VnforgeError::parse(off as u64, "u64", "EOF")
-    })?;
-    Ok(u64::from_le_bytes(s.try_into().unwrap()))
-}
 
 // ---- pickle protocol 2 codec (subset actually used by Ren'Py indexes) ----
 // Opcodes used: PROTO(0x80 2), EMPTY_DICT('}'), EMPTY_LIST(']'), MARK('('),
@@ -62,6 +57,11 @@ const BINPUT: u8 = b'q';
 const APPEND: u8 = b'a';
 const SETITEMS: u8 = b'u';
 const MEMOIZE: u8 = 0x94;
+const GLOBAL: u8 = b'c';
+const EMPTY_TUPLE: u8 = b')';
+const REDUCE: u8 = b'R';
+const TUPLE3: u8 = 0x87;
+const BINGET: u8 = b'h';
 
 struct PickleReader<'a> {
     b: &'a [u8],
@@ -115,11 +115,9 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
             MARK => marks.push(stack.len()),
             EMPTY_DICT => {
                 stack.push(PVal::Dict(BTreeMap::new()));
-                memo_push(&mut stack, &mut memo);
             }
             EMPTY_LIST => {
                 stack.push(PVal::List(Vec::new()));
-                memo_push(&mut stack, &mut memo);
             }
             NONE => stack.push(PVal::None),
             SHORT_BINUNICODE => {
@@ -129,7 +127,6 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                 })?;
                 r.pos += n;
                 stack.push(PVal::Str(String::from_utf8_lossy(s).into_owned()));
-                memo_push(&mut stack, &mut memo);
             }
             BINUNICODE => {
                 let n = r.u32()? as usize;
@@ -138,32 +135,28 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                 })?;
                 r.pos += n;
                 stack.push(PVal::Str(String::from_utf8_lossy(s).into_owned()));
-                memo_push(&mut stack, &mut memo);
             }
             // BININT1/BININT2/BININT (Ren'Py writes XORed offsets as
             // pickled ints via `int` put through BININT family).
-            b'\x8c' => unreachable!(),
             TUPLE => {
                 let m = marks.pop().ok_or_else(|| {
                     VnforgeError::parse(r.pos as u64, "MARK", "tuple without mark")
                 })?;
                 let items = stack.split_off(m);
                 stack.push(PVal::Tuple(items));
-                memo_push(&mut stack, &mut memo);
             }
             BINPUT => {
+                // 'q' BINPUT n: remember stack top under index n (one-byte).
                 let idx = r.u8len()?;
-                if let Some(v) = stack.last().cloned() {
-                    if idx == memo.len() {
-                        memo.push(v.clone());
-                    } else if idx < memo.len() {
-                        memo[idx] = v;
-                    } else {
-                        // Sparse memo index: pad.
+                let v = stack.last().cloned();
+                if let Some(v) = v {
+                    if memo.len() <= idx {
                         while memo.len() < idx {
                             memo.push(PVal::None);
                         }
                         memo.push(v);
+                    } else {
+                        memo[idx] = v;
                     }
                 }
             }
@@ -213,16 +206,81 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                     ));
                 }
             }
+            EMPTY_TUPLE => {
+                stack.push(PVal::Tuple(Vec::new()));
+            }
+            REDUCE => {
+                // GLOBAL(...) + args -> bytes(...): value is opaque here;
+                // model as the empty-bytes constructor call result.
+                let _args = stack.pop();
+                let _callable = stack.pop();
+                stack.push(PVal::Bytes(Vec::new()));
+            }
+            TUPLE3 => {
+                let v3 = stack.pop().ok_or_else(|| {
+                    VnforgeError::parse(r.pos as u64, "value", "TUPLE3 without operands")
+                })?;
+                let v2 = stack.pop().ok_or_else(|| {
+                    VnforgeError::parse(r.pos as u64, "value", "TUPLE3 without operands")
+                })?;
+                let v1 = stack.pop().ok_or_else(|| {
+                    VnforgeError::parse(r.pos as u64, "value", "TUPLE3 without operands")
+                })?;
+                stack.push(PVal::Tuple(vec![v1, v2, v3]));
+            }
+            BINGET => {
+                let idx = r.u8len()?;
+                if let Some(v) = memo.get(idx) {
+                    stack.push(v.clone());
+                } else {
+                    return Err(VnforgeError::parse(
+                        r.pos as u64,
+                        "memoized value",
+                        "BINGET of unknown index",
+                    ));
+                }
+            }
+            GLOBAL => {
+                // Two newline-terminated module/name lines; we only need
+                // `bytes` — consume and synthesize the callable marker as Str.
+                let mut line = Vec::new();
+                loop {
+                    let b = r.u8()?;
+                    if b == b'\n' { break; }
+                    line.push(b);
+                }
+                let _module = String::from_utf8_lossy(&line).into_owned();
+                let mut line2 = Vec::new();
+                loop {
+                    let b = r.u8()?;
+                    if b == b'\n' { break; }
+                    line2.push(b);
+                }
+                let name = String::from_utf8_lossy(&line2).into_owned();
+                if name != "bytes" {
+                    return Err(VnforgeError::parse(
+                        r.pos as u64,
+                        "GLOBAL bytes",
+                        &name,
+                    ));
+                }
+                stack.push(PVal::Str("bytes".into()));
+            }
             op => {
                 // BININT family (0x4a BININT1, 0x4d LONG1, 0x89 INT, ...)
                 // Keep the general path tolerant of numeric encodings.
                 match op {
                     0x4a => {
-                        let v = r.u8()?;
-                        stack.push(PVal::Int(v as i64));
+                        // 'J' BININT: 4-byte little-endian i32.
+                        let s = r.b.get(r.pos..r.pos + 4).ok_or_else(|| {
+                            VnforgeError::parse(r.pos as u64, "i32", "EOF")
+                        })?;
+                        r.pos += 4;
+                        stack.push(PVal::Int(i32::from_le_bytes(s.try_into().unwrap()) as i64));
                     }
                     0x4b => {
-                        let v = r.u32()?;
+                        // 'K' BININT1: single u8.
+                        let v = r.u8()?;
                         stack.push(PVal::Int(v as i64));
                     }
                     0x4d => {
@@ -243,13 +301,6 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                         }
                         stack.push(PVal::Int(v));
                     }
-                    0x89 => {
-                        let s = r.b.get(r.pos..r.pos + 4).ok_or_else(|| {
-                            VnforgeError::parse(r.pos as u64, "i32", "EOF")
-                        })?;
-                        r.pos += 4;
-                        stack.push(PVal::Int(i32::from_le_bytes(s.try_into().unwrap()) as i64));
-                    }
                     _ => {
                         return Err(VnforgeError::parse(
                             r.pos as u64,
@@ -258,7 +309,6 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                         ))
                     }
                 }
-                memo_push(&mut stack, &mut memo);
             }
         }
     }
@@ -281,25 +331,51 @@ fn encode_pickle_index(index: &RpaIndex) -> Vec<u8> {
     let mut out = vec![PROTO, 2];
     out.push(EMPTY_DICT);
     out.push(MEMOIZE);
+    out.push(MARK); // dict-level mark consumed by SETITEMS
     for (name, entries) in index {
         emit_str(&mut out, name);
         out.push(EMPTY_LIST);
         out.push(MEMOIZE);
         for e in entries {
             out.push(MARK);
-            out.extend_from_slice(&binint(e.offset as u64));
-            out.extend_from_slice(&binint(e.dlen as u64));
+            // Ren'Py stores offset^key / dlen^key in the index (loader.py
+            // undoes the XOR on read); our own parse applies key too.
+            out.extend_from_slice(&binint(e.offset ^ u64::from(RPA_KEY_FOR_ENCODE)));
+            out.extend_from_slice(&binint(e.dlen ^ u64::from(RPA_KEY_FOR_ENCODE)));
             // Empty prefix: Python writes b"" as SHORT_BINBYTES? No — the
             // archiver writes a 3-tuple whose prefix is b""; CPython encodes
             // it as `\x8c\x00` (SHORT_BINBYTES). We must emit the same bytes.
-            out.push(0x8c); // SHORT_BINBYTES with length 0
-            out.push(0);
+            // prefix b"": proto-2 pickles it as GLOBAL '__builtin__ bytes'
+            // + EMPTY_TUPLE + REDUCE (seen in real RPA indexes).
+            if e.prefix.is_empty() {
+                out.extend_from_slice(b"c__builtin__\nbytes\n");
+                out.push(EMPTY_TUPLE);
+                out.push(REDUCE);
+            } else {
+                // Non-empty prefix: same GLOBAL + REDUCE wrapping is invalid
+                // for data; real archives only carry empty prefixes here.
+                return_encoding_prefix_nonempty(&mut out, &e.prefix);
+            }
             out.push(TUPLE);
+            out.push(APPEND); // append this (offset, dlen, prefix) tuple
         }
-        out.push(APPEND);
     }
+    out.push(SETITEMS); // consume dict-level MARK + key/value pairs
     out.push(STOP);
     out
+}
+
+fn return_encoding_prefix_nonempty(out: &mut Vec<u8>, prefix: &[u8]) {
+    // Non-empty prefixes (rare, pre-6.99 Ren'Py): pickle as
+    // GLOBAL bytes + mark + per-byte BININT1s + TUPLE + REDUCE.
+    out.extend_from_slice(b"c__builtin__\nbytes\n");
+    out.push(MARK);
+    for &b in prefix {
+        out.push(0x4b); // K BININT1
+        out.push(b);
+    }
+    out.push(TUPLE);
+    out.push(REDUCE);
 }
 
 fn emit_str(out: &mut Vec<u8>, s: &str) {
@@ -315,14 +391,15 @@ fn emit_str(out: &mut Vec<u8>, s: &str) {
 }
 
 fn binint(v: u64) -> Vec<u8> {
-    // BININT1 if it fits, else BININT (i32) — this matches what CPython
-    // pickles for XORed 32-bit-ish values.
+    // K BININT1 / M BININT2 / J BININT — mirroring CPython's pickler
+    // for the int sizes Ren'Py indexes actually contain.
     if v <= 0xff {
-        vec![0x4a, v as u8]
+        vec![0x4b, v as u8]
     } else if v <= 0xffff {
-        vec![0x4b, (v & 0xff) as u8, ((v >> 8) & 0xff) as u8]
+        vec![0x4c, (v & 0xff) as u8, ((v >> 8) & 0xff) as u8]
     } else if v <= 0x7fffffff {
-        let mut b = vec![0x89];
+        // 'J' BININT: 4-byte LE i32.
+        let mut b = vec![0x4a];
         b.extend_from_slice(&(v as u32).to_le_bytes());
         b
     } else {
@@ -421,7 +498,7 @@ impl EngineAdapter for RenpyAdapter {
 
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
-        if head.as_slice() == b"RPA-3.0" {
+        if head.as_slice() == b"RPA-3.0 " {
             Some(Detection::certain("renpy", vec!["magic `RPA-3.0` at offset 0".into()]))
         } else if path.extension().and_then(|e| e.to_str()) == Some("rpa") {
             Some(Detection::heuristic("renpy", 0.3, vec!["`.rpa` extension".into()]))
@@ -600,11 +677,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.rpa");
         RenpyAdapter.repack(&fixture("renpy.rpa"), &map, &out).unwrap();
-        let rep = RenpyAdapter.unpack(&out, dir.path().join("u2")).unwrap();
+        let rep = RenpyAdapter.unpack(&out, &dir.path().join("u2")).unwrap();
         assert_eq!(rep.files, 2);
         let script = std::fs::read_to_string(dir.path().join("u2/script.rpy")).unwrap();
         assert!(script.contains("Good morning, world."));
         assert!(RenpyAdapter.probe(&out).is_some());
+    }
+
+    #[test]
+    fn encoder_decoder_roundtrip_internal() {
+        let mut idx: RpaIndex = BTreeMap::new();
+        idx.insert(
+            "script.rpy".into(),
+            vec![IndexEntry { offset: 51, dlen: 100, prefix: Vec::new() }],
+        );
+        let bytes = encode_pickle_index(&idx);
+        println!("ENC={:02x?}", bytes);
+        let decoded = decode_pickle(&bytes).expect("decode our own encoding");
+        println!("DEC={decoded:?}");
+        assert!(matches!(decoded, PVal::Dict(_)));
     }
 
     #[test]

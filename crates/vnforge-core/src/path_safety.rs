@@ -29,6 +29,15 @@ pub fn safe_entry_path(name: &str) -> std::result::Result<PathBuf, SafePathError
     }
     // Windows archives store paths with `\`; treat both separators alike.
     let normalized = name.replace('\\', "/");
+    // Windows drive-absolute names ("C:/Windows/evil") are not caught by
+    // `Path::is_absolute()` on POSIX hosts, so check for the drive prefix
+    // explicitly (VNTools-rs guards the same case via `is_windows_device_name`).
+    if normalized.len() >= 2 {
+        let b = normalized.as_bytes();
+        if b[1] == b':' && b[0].is_ascii_alphabetic() {
+            return Err(SafePathError::Absolute(name.to_string()));
+        }
+    }
     let path = Path::new(&normalized);
     if path.is_absolute() {
         return Err(SafePathError::Absolute(name.to_string()));

@@ -1,0 +1,26 @@
+[
+  {
+    "id": "first.ks:1",
+    "source": ";\tコンパイル後に作成された物です",
+    "context": "kirikiri .ks line 1 (tags inline)",
+    "encoding": "shift_jis"
+  },
+  {
+    "id": "first.ks:2",
+    "source": "こんにちは。[voice vo001]",
+    "context": "kirikiri .ks line 2 (tags inline)",
+    "encoding": "shift_jis"
+  },
+  {
+    "id": "first.ks:3",
+    "source": "【選択肢１】",
+    "context": "kirikiri .ks line 3 (tags inline)",
+    "encoding": "shift_jis"
+  },
+  {
+    "id": "first.ks:4",
+    "source": "エフェクト表示。[cg bg01]",
+    "context": "kirikiri .ks line 4 (tags inline)",
+    "encoding": "shift_jis"
+  }
+]
