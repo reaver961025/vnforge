@@ -159,45 +159,37 @@ def gen_nsa():
     print("nscripter.nsa:", len(blob), "bytes (LZSS self-test OK)")
 
 # ---------------------------------------------------------------- PFS
+
 def gen_pfs():
-    # pf8: 'pf' + version digit + u32 index_size + i32 count + index + data
-    entries = [
-        (b"data/scenario.txt", b"hello artemis\n"),          # unencrypted v2-style
-    ]
-    # Build index: name_len i32 + name + offset u32 + size u32
-    # version 8 => SHA1(index) XORed over entry data
-    version = 8
+    # pf8 per GARbro ArcPFS.cs: 'pf8' + index_size u32 + index blob + data.
+    # The index blob (read from offset 7) = count i32 + records; entries
+    # begin at blob+4 (GARbro index_offset = 4). Data region is XORed with
+    # SHA1(index-blob) as a repeating key; each entry restarts the key at 0
+    # (GARbro wraps each entry in its own encrypted stream).
     files = [
-        (b"data/scenario.txt", b"\x93\xfa\x96\x7b\x8c\xea line\n"),  # SJIS-ish bytes
+        (b"data/scenario.txt", "世界でline。\n".encode("shift-jis")),
         (b"data/ui.dat", b"UIBLOB" * 4),
     ]
-    index = bytearray()
-    table = bytearray()
-    names = []
+    records = bytearray()
     for name, data in files:
-        names.append((name, data))
-    # first pass: compute offsets with a placeholder (size known after)
-    # simpler: data laid out sequentially after index; index size depends only on names
-    idx = bytearray()
-    for name, data in files:
-        idx += struct.pack("<i", len(name)) + name
-        idx += b"\x00\x00\x00\x00\x00\x00\x00\x00"  # offset+size patched later
-    # compute entry data start = 7 + len(index)
-    index_size = len(idx)
-    # patch offsets
-    off = 7 + index_size
-    body = bytearray()
+        records += struct.pack('<i', len(name)) + name + b'\x00' * 8
+    index = struct.pack('<i', len(files)) + bytes(records)
+    idx_size = len(index)
+    off = 7 + idx_size
+    p = 4
     for i, (name, data) in enumerate(files):
-        struct.pack_into("<I", idx, 4 + i * (4 + len(name) + 8) + 4 + len(name), off)
-        struct.pack_into("<I", idx, 4 + i * (4 + len(name) + 8) + 4 + len(name) + 4, len(data))
-        body += data
+        nl = len(name)
+        struct.pack_into('<I', records, p - 4 + 4 + nl, off)
+        struct.pack_into('<I', records, p - 4 + 4 + nl + 4, len(data))
         off += len(data)
-    header = b"pf" + str(version).encode() + struct.pack("<I", len(idx)) + struct.pack("<i", len(files))
-    blob = header + bytes(idx) + bytes(body)
+        p += 12 + nl
+    index = struct.pack('<i', len(files)) + bytes(records)
+    key = hashlib.sha1(index).digest()
+    enc = [bytes(b ^ key[j % len(key)] for j, b in enumerate(data)) for _, data in files]
+    blob = b'pf8' + struct.pack('<I', idx_size) + index + b''.join(enc)
     with open(os.path.join(OUT, "artemis.pfs"), "wb") as f:
         f.write(blob)
-    # expected SHA1 key over index bytes
-    print("artemis.pfs:", len(blob), "bytes; sha1(index)=", hashlib.sha1(bytes(idx)).hexdigest()[:12])
+    print("artemis.pfs:", len(blob), "bytes")
 
 # ---------------------------------------------------------------- MAJIRO
 def crc32_majiro(b: bytes) -> int:

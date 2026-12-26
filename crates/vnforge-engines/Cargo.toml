@@ -9,16 +9,18 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = ["kirikiri", "renpy", "yuris", "nscripter"]
+default = ["kirikiri", "renpy", "yuris", "nscripter", "artemis"]
 kirikiri = []
 renpy = []
 yuris = []
 nscripter = []
+artemis = []
 
 [dependencies]
 vnforge-core = { path = "../vnforge-core" }
 flate2.workspace = true
 adler.workspace = true
+sha1.workspace = true
 encoding_rs.workspace = true
 rayon.workspace = true
 serde.workspace = true

@@ -20,6 +20,8 @@ pub mod renpy;
 pub mod yuris;
 #[cfg(feature = "nscripter")]
 pub mod nscripter;
+#[cfg(feature = "artemis")]
+pub mod artemis;
 
 use std::sync::Arc;
 
@@ -45,6 +47,10 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "nscripter")]
     {
         builder = builder.register(Arc::new(nscripter::NscripterAdapter));
+    }
+    #[cfg(feature = "artemis")]
+    {
+        builder = builder.register(Arc::new(artemis::ArtemisAdapter));
     }
     builder.build()
 }
