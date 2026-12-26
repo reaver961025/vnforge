@@ -18,6 +18,8 @@ pub mod kirikiri;
 pub mod renpy;
 #[cfg(feature = "yuris")]
 pub mod yuris;
+#[cfg(feature = "nscripter")]
+pub mod nscripter;
 
 use std::sync::Arc;
 
@@ -39,6 +41,10 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "yuris")]
     {
         builder = builder.register(Arc::new(yuris::YurisAdapter));
+    }
+    #[cfg(feature = "nscripter")]
+    {
+        builder = builder.register(Arc::new(nscripter::NscripterAdapter));
     }
     builder.build()
 }
