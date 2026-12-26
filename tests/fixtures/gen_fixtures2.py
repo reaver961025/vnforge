@@ -241,16 +241,11 @@ def gen_majiro():
 def gen_buriko():
     entries = [
         (b"bgscene.bg", b"BGDATA-payload-0001"),
-        (b"se\bow.wav", b"\x00" * 0x40 + b"bw  " + b"RIFFaudio"),  # bw-encrypted style
-        (b"voice\ev01.ogg", b"OggS-buriko-voice"),
+        (b"sound/ow.wav", b"\x00" * 4 + b"bw  " + b"\x00" * 0x38 + b"RIFFaudio"),
+        (b"voice/ev01.ogg", b"OggS-buriko-voice"),
     ]
     count = len(entries)
-    hdr = b"BURIKO ARC20"[:10] + struct.pack("<H", 0) + struct.pack("<I", count)
-    # wait: magic is 10 bytes exactly "BURIKO ARC" + "20"? akaibu: [u8;10] magic then version u16 then count u32
-    # GARbro: "BURIKO ARC20\0" ... akaibu reads magic 10 bytes ("BURIKO ARC"?) — check bytes:
-    # "BURIKO ARC20" is 12 chars. akaibu: magic [u8;10] + version u16 => 12 bytes total.
-    # So magic="BURIKO ARC" (10) + version "20" as u16 (0x3230 LE? version parsed as number!)
-    # akaibu parses version with .parse::<u16>() from utf8 of 2 bytes "20" => 20.
+    # akaibu buriko.rs: magic "BURIKO ARC" (10 bytes) + version u16 + count u32.
     hdr = b"BURIKO ARC" + struct.pack("<H", 20) + struct.pack("<I", count)
     index = bytearray()
     body = bytearray()
@@ -262,7 +257,7 @@ def gen_buriko():
         index += nb + b"\x00" * (0x60 - len(nb))
         index += struct.pack("<I", len(body))          # offset relative to data start
         index += struct.pack("<I", len(data))
-        index += b"\x00" * 18
+        index += b"\x00" * 24                           # pad to 0x80 per entry
         body += data
     blob = hdr + bytes(index) + bytes(body)
     with open(os.path.join(OUT, "buriko.arc"), "wb") as f:

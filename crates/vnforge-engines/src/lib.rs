@@ -24,6 +24,8 @@ pub mod nscripter;
 pub mod artemis;
 #[cfg(feature = "majiro")]
 pub mod majiro;
+#[cfg(feature = "buriko")]
+pub mod buriko;
 
 use std::sync::Arc;
 
@@ -57,6 +59,10 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "majiro")]
     {
         builder = builder.register(Arc::new(majiro::MajiroAdapter));
+    }
+    #[cfg(feature = "buriko")]
+    {
+        builder = builder.register(Arc::new(buriko::BurikoAdapter));
     }
     builder.build()
 }
