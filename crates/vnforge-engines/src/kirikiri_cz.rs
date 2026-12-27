@@ -42,6 +42,7 @@ const CZ_DEFAULT_KEY: [u8; 16] = [
 ];
 
 type CbcDec = cbc::Decryptor<aes::Aes128>;
+#[allow(dead_code)] // encoder kept for the future repack path
 type CbcEnc = cbc::Encryptor<aes::Aes128>;
 type AesBlock = GenericArray<u8, <aes::Aes128 as aes::cipher::BlockSizeUser>::BlockSize>;
 
@@ -99,6 +100,7 @@ fn aes_cbc_decrypt(
 
 /// AES-128-CBC encrypt helper for tests: pads with zeros to a block
 /// multiple, returns ciphertext.
+#[allow(dead_code)] // encoder kept for the future repack path
 fn aes_cbc_encrypt(data: &[u8], iv: &[u8; 16]) -> Vec<u8> {
     let padded_len = data.len().div_ceil(16) * 16;
     let mut blocks: Vec<AesBlock> = Vec::with_capacity(padded_len / 16);

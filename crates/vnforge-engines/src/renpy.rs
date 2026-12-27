@@ -358,6 +358,7 @@ fn mask(bits: usize) -> u64 {
     if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }
 }
 
+#[allow(dead_code)] // pickle writer op kept for completeness
 fn memo_push(stack: &mut Vec<PVal>, memo: &mut Vec<PVal>) {
     if let Some(v) = stack.last().cloned() {
         memo.push(v);

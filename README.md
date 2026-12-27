@@ -37,10 +37,18 @@ This project stands on the shoulders of these references (also cited inline in t
 | NScripter | `.nsa` | ✅ | ✅ (rebuild uncompressed, GARbro writer layout; **encrypted NSAs re-encrypt on repack**) | ✅ `0.ks` (Shift-JIS) | big-endian index; ONScripter LZSS (MSB-first, ring 256, len j+2); SPB/NBZ = typed Unsupported; **whole-file password encryption (GARbro `EncryptedStream.cs`)**: per-block (1 KiB) RC4-style keystream keyed by MD5‖SHA1 of the block number, HMAC-SHA512 with the game password from `VNFORGE_NSCRYPTER_KEY` |
 | Artemis | `.pfs` | ✅ | ✅ (re-derives SHA1 key from rebuilt index) | ✅ `.txt` (UTF-8/SJIS fallback) | pf2/pf6/pf8; data XOR = SHA1(index), per-entry restart; SCR `.s` blob text undocumented |
 | Majiro | `.arc` | ✅ | ✅ (GARbro writer: CRC32-sorted records) | ⚠️ plain `.txt`/`.s` only | `MajiroArcV1-3.000`; CRC32 name hashes; `.mjo` string pool undocumented — not guessed |
-| AdvHD | `.arc` | ✅ | ✅ | ⚠️ plain `.txt`/`.s` only | `BURIKO ARC20`, 0x80 entries; `bw  ` sound header (0x40) skipped like akaibu; `.ws2` per-game XOR out of scope |
+| AdvHD | `.arc` | ✅ | ✅ | ⚠️ plain `.txt`/`.s` only | `BURIKO ARC20`, 0x80 entries; `bw  ` sound header (0x40) skipped like akaibu; **`.ws2`/`.json` scripts decode on unpack / re-encode on repack** (GARbro `ArcPulltop.DecodeScript`: per-byte ROR2) — the opcode stream itself stays opaque, so text extraction remains on plain files |
 | Willplus | `.arc` | ✅ | ✅ | ⚠️ plain `.txt` only | `LINK6\x86\x31`, size-prefixed records, UTF-16LE names; cg-BMP XOR needs sibling `params.dat` — out of single-file scope |
 | CatSystem2 | `.int` | ✅ | ✅ | ✅ `.cst` (Shift-JIS) | `KIF\0`; 0x48 v2 + legacy 0x28 v1 records; **encrypted Frontwing variant**: Blowfish key derived from the in-file seed (MT port), names via per-game key in `VNFORGE_CATSYSTEM_KEY` (typed error if absent); plain variant differentially verified vs GarEx |
 | QLIE | `.pack` | ✅ (V1/V2/V3.0/V3.1) | ⚠️ verbatim-only (GARbro CanWrite=false) | ⚠️ plain `.txt`/`.s` only | footer `FilePackVerX.Y`; V1/V2 name+entry XOR (MMX lanes); **V3.x: key material embedded in the 0x440 trailer** (researched via akaibu/GARbro — no external key.fkey needed), hash-data stream decrypt, `pack_keyfile` method-1/2 chains, `'1PC\xFF'` decompression |
+| BGI / Ethornell v1 | `.arc` | ✅ (DSC entries decompress) | ✅ (stored blobs untouched; translated `.txt` re-stored raw — no public DSC encoder) | ⚠️ plain `.txt` only | `Pack`+`File    ` header, 0x20 entries; **DSC FORMAT 1.00**: keyed-LCG Huffman table + 12-bit LZSS (port of GARbro `DscDecoder`), keystream seeded in-file |
+| Eushully | `.alf` (+`sys4ini.bin`) | ✅ | ⚠️ same-size text edits only | ⚠️ plain `.txt` only | headerless blob; entries via sibling `S4IC`/`S3IC` (LZSS index) / `S3IN` / `S4AC` — auto-probes `sys4ini.bin`/`sys3ini.bin`, else `VNFORGE_EUSHULLY_INDEX`; unpack is driven by the INI (differentially verified vs GARbro `ArcALF`) |
+| Malie | `.lib` | ✅ (nested containers flattened) | ⚠️ same-size text edits only | ⚠️ plain `.txt` only | `LIB\0`, 0x30 entries, container-relative offsets; nested LIB recursion like GARbro `ArcLIB` |
+| Liar-soft | `.xfl` | ✅ (nested `.xfl` containers flattened) | ✅ (GARbro `Create` writer layout; nesting preserved) | ⚠️ plain `.txt` only | sig 0x0001424C, 40-byte entries, data-region-relative offsets |
+| Silky's AI6WIN | `.arc` | ✅ (LZSS entries decompress) | ✅ (stored rebuild) | ⚠️ plain `.txt` only | count BE + 0x104+12 entries; names stored obfuscated (`name[j] -= len+1-j`), BE size/unpacked/offset |
+| AliceSoft ALK | `.alk` | ✅ | ✅ | ⚠️ cp932 text-bearing rows only | `ALK0` + 8-byte offset/size rows, unnamed entries (`base#NNNN`, GARbro naming) |
+| Key/PAK | `.pak`/`.pck` | ✅ | ✅ (block-aligned rebuild, names region preserved) | ⚠️ plain `.txt` (UTF-16LE/SJIS sniff) | Siglus `Scene.pck` & RealLive family: block-aligned entries, optional UTF-8 names region (flags bit 1), index located by GARbro's first-offset scan |
+| LiveMaker | `.dat` (vff) | ✅ (zlib flag 0/3 decompress) | ✅ (names/offsets re-encrypted, zlib re-deflated) | ⚠️ plain `.txt` only | `vff` header; TpRandom keystream on names + offsets (seed 0x75D6EE39, reset between phases); chunk-shuffled flag-2 payloads = typed Unsupported (documented gap) |
 
 Detection: magic-number probe first (confidence 1.0); extension fallback (≤ 0.3). Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri`.
 
@@ -58,15 +66,19 @@ wrong decode.
 | `VNFORGE_NSCRYPTER_KEY` | NScripter | the NSA password (ASCII). Encrypted NSAs fail plain-index parse; the adapter retries through the GARbro `EncryptedViewStream` port (per-1 KiB-block RC4-style keystream, MD5‖SHA1-of-block-number HMAC-SHA512 key). Repack re-encrypts so the output stays valid for the same game. |
 | `VNFORGE_KIRIKIRI_CRYPT` | Kirikiri | the per-title scheme for `protect`-flagged entries. Three spellings: plain name (`hash`, `fate`, `mizukake`, `flyingshine`, `okiba`, `dieselmine`, `damegane`, `nephrite`, `alteredpink`, `natsupochi`, `poringsoft`, `applique`, `sourire`, `hibiki`, `haikuo`, `exa`, `yuzu`, `highrunning`, `kiss`, `festival`, `pinpoint`, `hybrid`, `mado`, `akabei`); `name@Title` for the parameterized schemes whose per-game values are **embedded** in vnforge (extracted from GARbro's `Formats.dat` scheme database): `smx@Bura Bura`, `akabei@Inochi no Spare`, `mado@Yakimochi Stream`, `smile@Imouto no Seiiki`, `stripe@Specialite!`, `xor@Deatte 5-fun wa Ore no Mono!`, `puca` (PURELY x CATION tables + hash-derived fallback); or `name:params` for explicit values: `smx:3:3,5,4,3,8`, `akabei:771534797`, `smile:552518022:134:60`, `stripe:175`, `xor:53`, `gensou:0102FF80:305419896,591751049`. The Cx-family cZ container filter (AES-128-CBC with GARbro's fixed default key + LCG IV + optional zlib) is applied automatically after the byte cipher. |
 | `VNFORGE_CATSYSTEM_KEY` | CatSystem2 | the per-game hex u32 main key for the encrypted Frontwing INT variant (name cipher seed). |
+| `VNFORGE_EUSHULLY_INDEX` | Eushully | path to the ALF-side index file (`sys4ini.bin` / `sys3ini.bin` / a `.AAI`). Without it the adapter first probes the sibling files automatically; if absent, a typed engine error names the variable. |
 
 Still not implemented (deliberately — the algorithm is not public or the
 key material lives outside the archive): the Cx/Senren/Nana/Riddle VM
 bytecode ciphers (per-title YuzKey/ControlBlock programs — porting the
 obfuscation VM is out of scope), Rhapsody's external filelist name
-resolution, ChainReaction's per-game plugin binaries, AdvHD `.ws2`
-scenario XOR (per-game, not in GARbro/akaibu either — no reference to
-port), Willplus cg-BMP pixel XOR (needs the sibling `params.dat`, a second
-file, out of the single-file adapter contract). Each surfaces as a typed
+resolution, ChainReaction's per-game plugin binaries, Willplus cg-BMP pixel XOR (needs the sibling `params.dat`, a second
+file, out of the single-file adapter contract), Wolf RPG Editor `.wolf`
+(no public reference implementation — GARbro itself has no reader and
+every public tool ships per-game key tables as prebuilt binaries; see
+docs/roadmap-formats.md for the full decision), LiveMaker vff
+chunk-shuffled payloads (GARbro `ReshuffleStream`/`TpScramble` — port
+pending). Each surfaces as a typed
 error or documented gap instead of being guessed at.
 
 ## Workspace layout

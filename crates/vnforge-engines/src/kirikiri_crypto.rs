@@ -137,7 +137,7 @@ pub(crate) fn decrypt_entry(
         }
         "mizukake" => {
             let base = offset;
-            for (i, b) in data.iter_mut().enumerate() {
+            for (_i, b) in data.iter_mut().enumerate() {
                 *b ^= 0xB6;
             }
             for (i, b) in data.iter_mut().enumerate() {
@@ -184,11 +184,11 @@ pub(crate) fn decrypt_entry(
             for (i, b) in data.iter_mut().enumerate() {
                 let off = offset + i as u64;
                 if off < 123 {
-                    *b ^= (21u8.wrapping_mul(k));
+                    *b ^= 21u8.wrapping_mul(k);
                 } else if off < 246 {
                     *b = b.wrapping_add(-(32i32 * k as i32) as u8);
                 } else if off < 369 {
-                    *b ^= (43u8.wrapping_mul(k));
+                    *b ^= 43u8.wrapping_mul(k);
                 } else {
                     *b = b.wrapping_add(-(54i32 * k as i32) as u8);
                 }
@@ -439,7 +439,6 @@ pub(crate) fn encrypt_entry(
         "mizukake" => {
             // GARbro MizukakeCrypt.Encrypt: xor, then patches at 0x3f82/0x83,
             // then decrement at 0x103 (decrypt applies them in reverse order).
-            let hash = key.hash;
             for b in data.iter_mut() {
                 *b ^= 0xB6;
             }
@@ -475,11 +474,11 @@ pub(crate) fn encrypt_entry(
             for (i, b) in data.iter_mut().enumerate() {
                 let off = offset + i as u64;
                 if off < 123 {
-                    *b ^= (21u8.wrapping_mul(k));
+                    *b ^= 21u8.wrapping_mul(k);
                 } else if off < 246 {
                     *b = b.wrapping_sub(-(32i32 * k as i32) as u8);
                 } else if off < 369 {
-                    *b ^= (43u8.wrapping_mul(k));
+                    *b ^= 43u8.wrapping_mul(k);
                 } else {
                     *b = b.wrapping_sub(-(54i32 * k as i32) as u8);
                 }

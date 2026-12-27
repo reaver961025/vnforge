@@ -25,8 +25,6 @@
 
 use std::path::Path;
 
-use rayon::prelude::*;
-
 #[path = "catsystem_crypto.rs"]
 mod catsystem_crypto;
 use catsystem_crypto::{decipher_name, main_key_from_env, Blowfish, MersenneTwister};
@@ -285,7 +283,7 @@ impl EngineAdapter for CatsystemAdapter {
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&(count as u32).to_le_bytes());
         let data_start = 8 + count * RECORD_SIZE;
-        let mut body = Vec::new();
+        let body = Vec::new();
         let mut records = Vec::new();
         let mut running = data_start as u32;
         for (name, bytes) in &items {

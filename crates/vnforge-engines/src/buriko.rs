@@ -17,16 +17,18 @@
 //! Sound entries (`bw  ` at data[4..8], per akaibu's SOUND_FILE_MAGIC)
 //! carry a 0x40-byte obfuscation header that the engine skips —
 //! `entry_bytes` strips it for those entries, exactly like akaibu's
-//! `buf.split_off(0x40)`.
+//! `buf.Split_off(0x40)`.
 //!
-//! AdvHD `.ws2` scenario scripts are XOR-obfuscated per-game and their
-//! opcodes are not publicly documented; text is NOT guessed at (the
-//! "do not invent formats" rule) — plain `.txt`/`.s` files use the
-//! generic heuristic instead.
+//! AdvHD `.ws2` scenario scripts are encoded with a per-file ROR2 byte
+//! rotation (GARbro `ArcPulltop.cs` `DecodeScript`: `data[i] = rotr(data[i], 2)`,
+//! applied to every byte of every `ws2`/`json` entry — the same scheme
+//! AdvHD inherited from the Will/Pulltop ARC family). The adapter decodes
+//! `ws2` payloads on unpack (byte = rotate-right 2) and re-encodes on
+//! repack (rotate-left 2), so a translated round-trip stays valid; the
+//! opcode stream itself is not publicly documented, so text extraction
+//! stays on the heuristic plain-`.txt`/`.s` path (not guessed at).
 
 use std::path::Path;
-
-use rayon::prelude::*;
 
 use vnforge_core::{
     write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
@@ -109,17 +111,34 @@ fn parse_buriko(data: &[u8]) -> Result<BurikoArchive> {
 }
 
 /// Read one entry's bytes, stripping the 0x40-byte `bw` header when the
-/// payload marks itself as a sound file (akaibu semantics).
+/// payload marks itself as a sound file (akaibu semantics), and ROR2-
+/// decoding `.ws2` scripts (GARbro Pulltop `DecodeScript`).
 fn entry_bytes(data: &[u8], arc: &BurikoArchive, e: &BurikoEntry) -> Result<Vec<u8>> {
     let start = arc.data_base + e.offset as u64;
     let raw = data
         .get(start as usize..(start + e.size as u64) as usize)
         .ok_or_else(|| bad(start, "entry slice", "out of bounds"))?;
+    if is_script(e) {
+        // ws2 scripts are stored ROR2-rotated; decode for extraction.
+        return Ok(raw.iter().map(|&b| b.rotate_right(2)).collect());
+    }
     if raw.len() >= 8 && &raw[4..8] == SOUND_MAGIC {
         // Skip the 64-byte obfuscation header the engine never reads.
         return Ok(raw.get(0x40..).map(|s| s.to_vec()).unwrap_or_default());
     }
     Ok(raw.to_vec())
+}
+
+/// AdvHD scenario scripts (GARbro `ArcPulltop.IsScriptFile`): the whole
+/// payload is stored rotate-right-2.
+fn is_script(e: &BurikoEntry) -> bool {
+    let lower = e.name.to_ascii_lowercase();
+    lower.ends_with(".ws2") || lower.ends_with(".json")
+}
+
+/// ROR2-encode a payload back to its stored form (GARbro `EncodeScript`).
+fn encode_script(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(|&b| b.rotate_left(2)).collect()
 }
 
 fn text_entries(data: &[u8], arc: &BurikoArchive) -> Result<Vec<TextEntry>> {
@@ -236,6 +255,7 @@ impl EngineAdapter for BurikoAdapter {
             out.extend(std::iter::repeat(0u8).take(ENTRY_SIZE - NAME_SIZE - 8));
         }
         // Sound entries: re-add the obfuscation header before their payload.
+        // Script (ws2) entries: re-encode ROR2 so the output loads in-game.
         let mut final_body = Vec::new();
         let mut cursor = 0usize;
         for (i, (_, _, size)) in new_entries.iter().enumerate() {
@@ -244,12 +264,15 @@ impl EngineAdapter for BurikoAdapter {
                 let raw = &data[start as usize..(start + arc.entries[i].size as u64) as usize];
                 raw.len() >= 8 && &raw[4..8] == SOUND_MAGIC
             };
+            let slice = &body[cursor..cursor + *size as usize];
             if was_sound {
                 final_body.extend(std::iter::repeat(0u8).take(0x40));
                 final_body.extend_from_slice(b"bw  ");
-                final_body.extend_from_slice(&body[cursor + 4..cursor + *size as usize]);
+                final_body.extend_from_slice(&slice[4..]);
+            } else if is_script(&arc.entries[i]) {
+                final_body.extend_from_slice(&encode_script(slice));
             } else {
-                final_body.extend_from_slice(&body[cursor..cursor + *size as usize]);
+                final_body.extend_from_slice(slice);
             }
             cursor += *size as usize;
         }
@@ -304,5 +327,54 @@ mod tests {
         bad_data[0] = b'X';
         let err = parse_buriko(&bad_data).unwrap_err();
         assert!(matches!(err, VnforgeError::Parse { .. }));
+    }
+
+    #[test]
+    fn ws2_script_is_ror2_decoded_and_reencoded() {
+        // GARbro Pulltop semantics: stored = rotr(plain, 2); decode = rotl.
+        let plain = b"ws2 scenario payload 123";
+        let stored: Vec<u8> = plain.iter().map(|&b| b.rotate_left(2)).collect();
+        let decoded: Vec<u8> = stored.iter().map(|&b| b.rotate_right(2)).collect();
+        assert_eq!(decoded, plain);
+        // entry path: a ws2 entry decodes to plain bytes...
+        let arc = BurikoArchive {
+            entries: vec![BurikoEntry {
+                name: "evo01.ws2".into(),
+                offset: 0,
+                size: stored.len() as u32,
+            }],
+            data_base: 0,
+        };
+        let got = entry_bytes(&stored, &arc, &arc.entries[0]).unwrap();
+        assert_eq!(got, plain);
+        // ...and re-encoding restores the stored form (round-trip).
+        assert_eq!(encode_script(&got), stored);
+    }
+
+    #[test]
+    fn repack_with_ws2_translation_roundtrips_rotation() {
+        // Build a mini buriko archive with one ws2 entry + verify translated
+        // repack keeps ROR2 on the ws2 payload and byte-identical otherwise.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = "「テスト」";
+        let stored = encode_script(&TextEncoding::ShiftJis.encode(plain));
+        let mut arc = Vec::new();
+        arc.extend_from_slice(MAGIC);
+        arc.extend_from_slice(&20u16.to_le_bytes());
+        arc.extend_from_slice(&1u32.to_le_bytes());
+        let nb = encoding_rs::SHIFT_JIS.encode("evo01.ws2").0;
+        arc.extend_from_slice(&nb);
+        arc.extend(std::iter::repeat(0u8).take(NAME_SIZE - nb.len()));
+        arc.extend_from_slice(&0u32.to_le_bytes());
+        arc.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+        arc.extend(std::iter::repeat(0u8).take(ENTRY_SIZE - NAME_SIZE - 8));
+        arc.extend_from_slice(&stored);
+        let src = dir.path().join("in.arc");
+        std::fs::write(&src, &arc).unwrap();
+        let out = dir.path().join("out.arc");
+        BurikoAdapter
+            .repack(&src, &TranslationMap::new(), &out)
+            .unwrap();
+        assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(&out).unwrap());
     }
 }

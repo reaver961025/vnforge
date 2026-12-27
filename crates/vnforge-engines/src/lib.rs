@@ -45,6 +45,23 @@ pub mod catsystem;
 #[cfg(feature = "qlie")]
 pub mod qlie;
 
+#[cfg(feature = "bgi")]
+pub mod bgi;
+#[cfg(feature = "eushully")]
+pub mod eushully;
+#[cfg(feature = "malie")]
+pub mod malie;
+#[cfg(feature = "liar")]
+pub mod liar;
+#[cfg(feature = "ai6win")]
+pub mod ai6win;
+#[cfg(feature = "alk")]
+pub mod alk;
+#[cfg(feature = "keypak")]
+pub mod keypak;
+#[cfg(feature = "livemaker")]
+pub mod livemaker;
+
 use std::sync::Arc;
 
 /// Registry with every feature-enabled adapter. This is what the CLI (and a
@@ -93,6 +110,38 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "qlie")]
     {
         builder = builder.register(Arc::new(qlie::QlieAdapter));
+    }
+    #[cfg(feature = "bgi")]
+    {
+        builder = builder.register(Arc::new(bgi::BgiAdapter));
+    }
+    #[cfg(feature = "eushully")]
+    {
+        builder = builder.register(Arc::new(eushully::EushullyAdapter));
+    }
+    #[cfg(feature = "malie")]
+    {
+        builder = builder.register(Arc::new(malie::MalieAdapter));
+    }
+    #[cfg(feature = "liar")]
+    {
+        builder = builder.register(Arc::new(liar::LiarAdapter));
+    }
+    #[cfg(feature = "ai6win")]
+    {
+        builder = builder.register(Arc::new(ai6win::Ai6WinAdapter));
+    }
+    #[cfg(feature = "alk")]
+    {
+        builder = builder.register(Arc::new(alk::AlkAdapter));
+    }
+    #[cfg(feature = "keypak")]
+    {
+        builder = builder.register(Arc::new(keypak::KeyPakAdapter));
+    }
+    #[cfg(feature = "livemaker")]
+    {
+        builder = builder.register(Arc::new(livemaker::LiveMakerAdapter));
     }
     builder.build()
 }

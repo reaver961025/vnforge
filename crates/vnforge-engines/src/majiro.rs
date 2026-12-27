@@ -26,8 +26,6 @@
 
 use std::path::Path;
 
-use rayon::prelude::*;
-
 use vnforge_core::{
     write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
     UnpackReport, VnforgeError,
@@ -62,6 +60,7 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 #[derive(Debug)]
+#[allow(dead_code)] // layout mirrors GARbro ArcMajiro entry
 struct MajiroEntry {
     name: String,
     hash: u32,
@@ -74,8 +73,10 @@ struct MajiroArchive {
     version: u8,
     entries: Vec<MajiroEntry>,
     /// Where file data starts (for bounds checks / rewriting).
+    #[allow(dead_code)]
     data_offset: u32,
     /// End of the archive data region.
+    #[allow(dead_code)]
     data_end: u32,
 }
 
@@ -287,7 +288,7 @@ impl EngineAdapter for MajiroAdapter {
         let mut names_sorted = Vec::new();
         let mut body_offsets: Vec<u32> = Vec::new();
         let mut data_offset = names_offset as u32;
-        let mut sorted_items: Vec<(String, Vec<u8>)> = Vec::new();
+        let _sorted_items: Vec<(String, Vec<u8>)> = Vec::new();
         for (_, name, _) in &combined {
             names_sorted.extend_from_slice(&encoding_rs::SHIFT_JIS.encode(name).0);
             names_sorted.push(0);

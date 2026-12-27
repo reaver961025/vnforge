@@ -26,8 +26,6 @@
 
 use std::path::Path;
 
-use rayon::prelude::*;
-
 use vnforge_core::{
     write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
     UnpackReport, VnforgeError,
@@ -56,6 +54,7 @@ fn le32(b: &[u8], off: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
+#[allow(dead_code)] // reader kept for future pf2 support
 fn le16(b: &[u8], off: usize) -> Result<u16> {
     let s = b.get(off..off + 2).ok_or_else(|| bad(off as u64, "u16", "EOF"))?;
     Ok(u16::from_le_bytes(s.try_into().unwrap()))
@@ -271,7 +270,7 @@ impl EngineAdapter for ArtemisAdapter {
         // SHA1 key is preserved) and re-encrypted data region.
         let index_size = le32(&data, 3)? as usize;
         let count = le32(&data, 7)? as i32;
-        let index_blob = data[7..7 + index_size].to_vec();
+        let _index_blob = data[7..7 + index_size].to_vec();
         let mut entries_out: Vec<(String, Vec<u8>)> = Vec::new();
         for e in &arc.entries {
             let mut bytes = entry_bytes(&data, &arc, e)?;
@@ -304,7 +303,7 @@ impl EngineAdapter for ArtemisAdapter {
         }
         // Recompute the index with new offsets/sizes (record layout matches
         // the parser), then rebuild data region and re-encrypt if keyed.
-        let version = data[2];
+        let _version = data[2];
         let mut new_index: Vec<u8> = Vec::new();
         // The index window starts with the count dword; entries follow.
         let leading: u32 = le32(&data[7..], 0)?;

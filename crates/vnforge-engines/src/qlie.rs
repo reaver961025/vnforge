@@ -33,8 +33,6 @@
 
 use std::path::Path;
 
-use rayon::prelude::*;
-
 use vnforge_core::{
     write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
     UnpackReport, VnforgeError,
