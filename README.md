@@ -26,6 +26,10 @@ This project stands on the shoulders of these references (also cited inline in t
 | [renpy](https://github.com/renpy/renpy) `loader.py` + `archiver.rpy` | Authoritative RPA-3.0 header + pickled index semantics, XOR key |
 | [unrpa](https://github.com/Lattyware/unrpa) | Cross-check of RPA index pickle opcodes in the wild |
 | [awesome-game-file-format-reversing](https://github.com/VelocityRa/awesome-game-file-format-reversing) | Format catalog for prioritizing future engines |
+| [rldev](https://github.com/eglaysher/rldev) (Haeleth) | Authoritative RealLive toolkit: SEEN.TXT TOC + bytecode grammar, compressor mask, PDT codecs (cross-checked with RLVM) |
+| [siglus_rs](https://github.com/xmoezzz/siglus_rs) (xmoezzz) | Rust RealLive/AVG32/Siglus port: scenario headers, expression parser, scene packs, LZSS, angou keys |
+| [libsys4 / alice-tools](https://github.com/nunuhara/alice-tools) (nunuhara) | System 4 `.ain` section reader + version gates + MSG1 obfuscation + MT19937 framing |
+| [pylivemaker](https://github.com/pmrowla/pylivemaker) (pmrowla) | LiveMaker 3: exe trailer/VF directory, LSB command structs, TpWord glyph records, LNS decompiler |
 
 ## Supported engines
 
@@ -49,6 +53,10 @@ This project stands on the shoulders of these references (also cited inline in t
 | AliceSoft ALK | `.alk` | ✅ | ✅ | ⚠️ cp932 text-bearing rows only | `ALK0` + 8-byte offset/size rows, unnamed entries (`base#NNNN`, GARbro naming) |
 | Key/PAK | `.pak`/`.pck` | ✅ | ✅ (block-aligned rebuild, names region preserved) | ⚠️ plain `.txt` (UTF-16LE/SJIS sniff) | Siglus `Scene.pck` & RealLive family: block-aligned entries, optional UTF-8 names region (flags bit 1), index located by GARbro's first-offset scan |
 | LiveMaker | `.dat` (vff) | ✅ (zlib flag 0/3 decompress) | ✅ (names/offsets re-encrypted, zlib re-deflated) | ⚠️ plain `.txt` only | `vff` header; TpRandom keystream on names + offsets (seed 0x75D6EE39, reset between phases); chunk-shuffled flag-2 payloads = typed Unsupported (documented gap) |
+| RealLive | `SEEN.TXT` + loose `SEEN*.TXT` | ✅ (blocks re-emitted as plain KPRL; LZ77+mask decoded; xor2 keys embedded/statistically derived) | ✅ (byte-identical empty; same-size textout edits — jump targets are absolute) | ✅ textouts (cp932/GBK/…; RLdev metadata encoding honored) | rldev `bytecode.ml`+`archiver.ml` ≡ siglus_rs `reallive` ≡ RLVM, all little-endian; 10 000-entry TOC; AVG2000 (KP2K/0x1cc) headers parsed; `.pdt`/`.pdt11` → PNG; **`.gdb` = documented decision** (zero references, see roadmap) |
+| Siglus (ss-era) | `Scene.pck` (`pack_scn`) + `.ss` | ✅ (easy-link + compressed: easy/exe angou XOR + Siglus LZSS) | ✅ (byte-identical empty; translated = string-pool rebuild + re-chunk) | ✅ `CD_TEXT`/`CD_NAME` (UTF-16LE, XOR `28807*id`) | siglus_rs `scene_pck`/`scene_stream` ≡ FuckGalEngine `SceUnPacker`; 132-byte `S_tnm_scn_header`, 23×i32 pack header, opcode scan operand-exact |
+| AliceSoft .ain | `.ain` | ✅ (section dump: info/code/strings/messages/functions) | ✅ (byte-identical empty; STR0/MSG0/MSG1 splice, framing preserved) | ✅ STR0 + MSG0/MSG1 (CP932) | libsys4 `ain.c` section stream + version gates (v1–14.1), MSG1 de-obfuscation `-i-0x60`, MT19937(0x5D3E3) framing, AI2-zlib |
+| LiveMaker exe/LSB | `game.exe` (+`lv` trailer), `.lsb` | ✅ (VF directory entries + LNS side-cars) | ✅ (byte-identical empty; TextIns TpWord splice, .lsb re-stored raw in rebuilt exe) | ✅ TpWord text blocks (swapped-CP932 chars) | pylivemaker `archive.py`/`lmscript.py`/`command.py`/`novel.py`; TpRandom keystreams, CRC-32 checksums, LSB v103–117 command table; LM-Pro encrypted entries = typed Unsupported (port pending) |
 
 Detection: magic-number probe first (confidence 1.0); extension fallback (≤ 0.3). Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri`.
 
@@ -67,6 +75,11 @@ wrong decode.
 | `VNFORGE_KIRIKIRI_CRYPT` | Kirikiri | the per-title scheme for `protect`-flagged entries. Three spellings: plain name (`hash`, `fate`, `mizukake`, `flyingshine`, `okiba`, `dieselmine`, `damegane`, `nephrite`, `alteredpink`, `natsupochi`, `poringsoft`, `applique`, `sourire`, `hibiki`, `haikuo`, `exa`, `yuzu`, `highrunning`, `kiss`, `festival`, `pinpoint`, `hybrid`, `mado`, `akabei`); `name@Title` for the parameterized schemes whose per-game values are **embedded** in vnforge (extracted from GARbro's `Formats.dat` scheme database): `smx@Bura Bura`, `akabei@Inochi no Spare`, `mado@Yakimochi Stream`, `smile@Imouto no Seiiki`, `stripe@Specialite!`, `xor@Deatte 5-fun wa Ore no Mono!`, `puca` (PURELY x CATION tables + hash-derived fallback); or `name:params` for explicit values: `smx:3:3,5,4,3,8`, `akabei:771534797`, `smile:552518022:134:60`, `stripe:175`, `xor:53`, `gensou:0102FF80:305419896,591751049`. The Cx-family cZ container filter (AES-128-CBC with GARbro's fixed default key + LCG IV + optional zlib) is applied automatically after the byte cipher. |
 | `VNFORGE_CATSYSTEM_KEY` | CatSystem2 | the per-game hex u32 main key for the encrypted Frontwing INT variant (name cipher seed). |
 | `VNFORGE_EUSHULLY_INDEX` | Eushully | path to the ALF-side index file (`sys4ini.bin` / `sys3ini.bin` / a `.AAI`). Without it the adapter first probes the sibling files automatically; if absent, a typed engine error names the variable. |
+| `VNFORGE_REALLIVE_REGNAME` | RealLive | the game's `#REGNAME` string (e.g. `KEY\CLANNAD_FV`) to select the embedded second-level XOR key table (CLANNAD FV, Little Busters!, SNOW+StudioMebius, Kud Wafter). |
+| `VNFORGE_REALLIVE_XOR2_KEY` | RealLive | explicit 32-hex-char second-level XOR key (16 bytes) for titles outside the embedded table; without any key the adapter attempts statistical derivation from the archive and errors out typed. |
+| `VNFORGE_SIGLUS_EXE_KEY` | Siglus | 32-hex-char per-title exe angou key (16 bytes) for compressed `Scene.pck` packs with `scn_data_exe_angou_mod != 0`. |
+| `VNFORGE_SIGLUS_SCENE_KEY` | Siglus | 512-hex-char replacement for the embedded 256-byte easy-angou table (per-title tables differ; the recovered reference table is the default). |
+| `VNFORGE_SIGLUS_STRING_CODEC` | Siglus | `xor` (default) or `plain` — how the `.ss` UTF-16 string pool is obfuscated. |
 
 Still not implemented (deliberately — the algorithm is not public or the
 key material lives outside the archive): the Cx/Senren/Nana/Riddle VM
@@ -76,9 +89,13 @@ resolution, ChainReaction's per-game plugin binaries, Willplus cg-BMP pixel XOR 
 file, out of the single-file adapter contract), Wolf RPG Editor `.wolf`
 (no public reference implementation — GARbro itself has no reader and
 every public tool ships per-game key tables as prebuilt binaries; see
-docs/roadmap-formats.md for the full decision), LiveMaker vff
+docs/roadmap-formats.md for the full decision), RealLive `.gdb` files
+(zero occurrences in rldev, RLVM and siglus_rs — no public reference
+to port; same documented-decision rationale), old-generation
+pre-ss Siglus scene files (no public reference), LiveMaker vff
 chunk-shuffled payloads (GARbro `ReshuffleStream`/`TpScramble` — port
-pending). Each surfaces as a typed
+pending) and LiveMaker Pro encrypted archive entries (xoshiro chunk
+scramble, pylivemaker `scramble.py` — port pending). Each surfaces as a typed
 error or documented gap instead of being guessed at.
 
 ## Workspace layout

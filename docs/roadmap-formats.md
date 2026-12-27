@@ -33,20 +33,46 @@ Implemented in `vnforge-engines` (all differentially verified against the GARbro
 | Liar-soft | `.xfl` | ✅ unpack/text/repack (nested containers, GARbro writer layout) | GARbro ArcXFL |
 | Silky's AI6WIN | `.arc` | ✅ unpack/text/repack (name obfuscation, BE fields, LZSS) | GARbro ArcAi6Win |
 | AliceSoft ALK | `.alk` | ✅ unpack/text/repack (unnamed `#NNNN` entries) | GARbro ArcALK |
+| AliceSoft System 4 | `.ain` | ✅ unpack/text/repack (AI2/MT19937 framing; MSG1 de-obfuscation) | libsys4 `ain.c`, alice-tools |
+| RealLive | `SEEN.TXT` + `.pdt` | ✅ unpack/text/repack (LZ77+mask, xor2 keys, AVG2000 headers; PDT→PNG) | rldev, siglus_rs, RLVM |
+| Siglus | `Scene.pck` + `.ss` | ✅ unpack/text/repack (easy-link + compressed chunks; UTF-16 XOR pools) | siglus_rs, FuckGalEngine |
+| LiveMaker exe/LSB | `game.exe`, `.lsb` | ✅ unpack/text/repack (VF directory, LSB commands, TpWord splice, LNS export) | pylivemaker |
 | Key/PAK (Siglus `Scene.pck`) | `.pak`/`.pck` | ✅ unpack/text/repack (block-aligned, optional names region) | GARbro ArcPAK |
 | LiveMaker | `.dat` (vff) | ✅ unpack/text/repack (TpRandom name/offset cipher, zlib flags; chunk-shuffle flag 2 = documented gap) | GARbro ArcVF |
 
-**Not implemented, documented decision:** Wolf RPG Editor `.wolf` —
-GARbro itself has no `.wolf` reader (verified: no `ArcWOLF` handler in
-GARbro's ArcFormats); the archives are encrypted with a per-game key
-derived inside the game exe, and every public tool (UberWolf, WolfSave)
-ships the key table as pre-built binaries. No public reference
-implementation exists to port byte-faithfully — per the project's "do
-not invent formats" rule this stays out until a documented
-implementation appears. The remaining Tier-1 entries from the original
-list: RealLive (`SEEN.TXT` bytecode — rldev; scheduled next), Siglus
-`Scene.pck` partially covered via Key/PAK (GARbro's handler), AliceSoft
-`.ain` (alice-tools), LiveMaker `.exe` embedding (pylivemaker).
+**Not implemented, documented decision (re-affirmed this pass):** Wolf
+RPG Editor `.wolf` — GARbro itself has no `.wolf` reader (verified: no
+`ArcWOLF` handler in GARbro's ArcFormats); the archives are encrypted
+with a per-game key derived inside the game exe, and every public tool
+(UberWolf, WolfSave) ships the key table as pre-built binaries. No
+public reference implementation exists to port byte-faithfully — per
+the project's "do not invent formats" rule this stays out until a
+documented implementation appears.
+
+**Also closed this pass (the remaining Tier-1 entries from the original
+list):** RealLive `SEEN.TXT` bytecode (rldev `bytecode.ml`/`archiver.ml`,
+cross-checked against siglus_rs `crates/reallive` and RLVM — all agree,
+all little-endian; the "byte-swapped SEEN" folklore is false), Siglus
+ss-era `Scene.pck` (`pack_scn` + `.ss` string tables — siglus_rs
+`scene_pck.rs` ≡ FuckGalEngine `SceUnPacker`), AliceSoft `.ain`
+(libsys4 `ain.c` section stream, MT19937/AI2 framing, MSG1 obfuscation)
+and LiveMaker `.exe` embedding + binary LSB (pylivemaker). Notes:
+
+- **RealLive `.gdb` — documented decision, same rationale as Wolf:** an
+  exhaustive case-insensitive search across rldev (sources + docs),
+  siglus_rs and RLVM finds zero occurrences; RLVM's data-type table
+  lists g00/pdt/anm/gan/hik/wav/ogg/nwa/mp3/ovk/koe/nwk — no gdb. No
+  public reference exists to port byte-faithfully, so `.gdb` stays out
+  (`.pdt` bitmaps ARE implemented, following rldev `vaconv/pdt.ml`).
+- **Siglus generations:** the ss-era format (Rewrite+/Summer Pockets
+  generation, `pack_scn` containers) is the one with public references
+  and is implemented; pre-ss scene files have no public reference and
+  stay out. GARbro's Key `ArcPAK` handler is a Key-family container,
+  not a Siglus one.
+- **LiveMaker:** the vff `.dat` container was already covered; this
+  pass adds the exe-embedded VF directory and binary LSB scripts. LM-Pro
+  encrypted entries remain a typed Unsupported (pylivemaker
+  `scramble.py` port pending), like the vff chunk-shuffle flag.
 
 Also closed this pass: the **AdvHD `.ws2` gap** — the payload is a
 per-file ROR2 rotation (GARbro `ArcPulltop.DecodeScript`), now decoded
