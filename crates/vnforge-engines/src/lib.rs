@@ -61,6 +61,14 @@ pub mod alk;
 pub mod keypak;
 #[cfg(feature = "livemaker")]
 pub mod livemaker;
+#[cfg(feature = "reallive")]
+pub mod reallive;
+#[cfg(feature = "siglus")]
+pub mod siglus;
+#[cfg(feature = "ain")]
+pub mod ain;
+#[cfg(feature = "lsb")]
+pub mod lsb;
 
 use std::sync::Arc;
 
@@ -142,6 +150,22 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "livemaker")]
     {
         builder = builder.register(Arc::new(livemaker::LiveMakerAdapter));
+    }
+    #[cfg(feature = "reallive")]
+    {
+        builder = builder.register(Arc::new(reallive::RealliveAdapter));
+    }
+    #[cfg(feature = "siglus")]
+    {
+        builder = builder.register(Arc::new(siglus::SiglusAdapter));
+    }
+    #[cfg(feature = "ain")]
+    {
+        builder = builder.register(Arc::new(ain::AinAdapter));
+    }
+    #[cfg(feature = "lsb")]
+    {
+        builder = builder.register(Arc::new(lsb::LsbAdapter));
     }
     builder.build()
 }
