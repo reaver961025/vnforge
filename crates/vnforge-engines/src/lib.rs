@@ -17,6 +17,12 @@ pub mod kirikiri;
 #[cfg(feature = "kirikiri")]
 #[path = "kirikiri_crypto.rs"]
 mod kirikiri_crypto;
+#[cfg(feature = "kirikiri")]
+#[path = "kirikiri_scheme_tables.rs"]
+mod kirikiri_scheme_tables;
+#[cfg(feature = "kirikiri")]
+#[path = "kirikiri_cz.rs"]
+mod kirikiri_cz;
 #[cfg(feature = "renpy")]
 pub mod renpy;
 #[cfg(feature = "yuris")]

@@ -31,7 +31,7 @@ This project stands on the shoulders of these references (also cited inline in t
 
 | Engine | Container | unpack | repack | text | Notes |
 | --- | --- | --- | --- | --- | --- |
-| Kirikiri | `.xp3` | ✅ | ✅ (byte-identical with empty map; rebuild path rewrites index) | ✅ `.ks` (Shift-JIS) | v1 & v2 headers; zlib segments; adler32 verified; **encrypted entries (protect flag 0x80000000)**: 24 GARbro `ICrypt` schemes selected via `VNFORGE_KIRIKIRI_CRYPT` (see "Encrypted archives & external keys"), typed error if absent |
+| Kirikiri | `.xp3` | ✅ | ✅ (byte-identical with empty map; rebuild path rewrites index) | ✅ `.ks` (Shift-JIS) | v1 & v2 headers; zlib segments; adler32 verified; **encrypted entries (protect flag 0x80000000)**: 24 plain + 6 parameterized GARbro `ICrypt` schemes (plus the cZ container filter) selected via `VNFORGE_KIRIKIRI_CRYPT` (see "Encrypted archives & external keys"), typed error if absent |
 | Ren'Py | `.rpa` | ✅ | ✅ (own pickle protocol-2 codec, XOR-correct offsets) | ✅ `.rpy` (UTF-8) | RPA-3.0; empty-translation repack is verbatim copy |
 | YU-RIS | `.ypf` | ✅ (v481 name table) | ❌ planned | ❌ planned | YBN string-pool semantics not publicly documented; documented limitation, not invented |
 | NScripter | `.nsa` | ✅ | ✅ (rebuild uncompressed, GARbro writer layout; **encrypted NSAs re-encrypt on repack**) | ✅ `0.ks` (Shift-JIS) | big-endian index; ONScripter LZSS (MSB-first, ring 256, len j+2); SPB/NBZ = typed Unsupported; **whole-file password encryption (GARbro `EncryptedStream.cs`)**: per-block (1 KiB) RC4-style keystream keyed by MD5‖SHA1 of the block number, HMAC-SHA512 with the game password from `VNFORGE_NSCRYPTER_KEY` |
@@ -56,12 +56,14 @@ wrong decode.
 | Variable | Engine | What it unlocks |
 | --- | --- | --- |
 | `VNFORGE_NSCRYPTER_KEY` | NScripter | the NSA password (ASCII). Encrypted NSAs fail plain-index parse; the adapter retries through the GARbro `EncryptedViewStream` port (per-1 KiB-block RC4-style keystream, MD5‖SHA1-of-block-number HMAC-SHA512 key). Repack re-encrypts so the output stays valid for the same game. |
-| `VNFORGE_KIRIKIRI_CRYPT` | Kirikiri | the per-title scheme name for `protect`-flagged entries: `fate`, `hash`, `mizukake`, `flyingshine`, `okiba`, `dieselmine`, `damegane`, `nephrite`, `alteredpink`, `natsupochi`, `poringsoft`, `applique`, `sourire`, `hibiki`, `haikuo`, `exa`, `yuzu`, `highrunning`, `kiss`, `festival`, `pinpoint`, `hybrid`, `mado`, `akabei`. Ported from GARbro `CryptAlgorithms.cs`; almost all key off the entry's adler32 hash. |
+| `VNFORGE_KIRIKIRI_CRYPT` | Kirikiri | the per-title scheme for `protect`-flagged entries. Three spellings: plain name (`hash`, `fate`, `mizukake`, `flyingshine`, `okiba`, `dieselmine`, `damegane`, `nephrite`, `alteredpink`, `natsupochi`, `poringsoft`, `applique`, `sourire`, `hibiki`, `haikuo`, `exa`, `yuzu`, `highrunning`, `kiss`, `festival`, `pinpoint`, `hybrid`, `mado`, `akabei`); `name@Title` for the parameterized schemes whose per-game values are **embedded** in vnforge (extracted from GARbro's `Formats.dat` scheme database): `smx@Bura Bura`, `akabei@Inochi no Spare`, `mado@Yakimochi Stream`, `smile@Imouto no Seiiki`, `stripe@Specialite!`, `xor@Deatte 5-fun wa Ore no Mono!`, `puca` (PURELY x CATION tables + hash-derived fallback); or `name:params` for explicit values: `smx:3:3,5,4,3,8`, `akabei:771534797`, `smile:552518022:134:60`, `stripe:175`, `xor:53`, `gensou:0102FF80:305419896,591751049`. The Cx-family cZ container filter (AES-128-CBC with GARbro's fixed default key + LCG IV + optional zlib) is applied automatically after the byte cipher. |
 | `VNFORGE_CATSYSTEM_KEY` | CatSystem2 | the per-game hex u32 main key for the encrypted Frontwing INT variant (name cipher seed). |
 
 Still not implemented (deliberately — the algorithm is not public or the
-key material lives outside the archive): Kirikiri's CzCrypt AES family,
-Rhapsody/PuCa/Gensou/Smx schemes (need game-exe tables), AdvHD `.ws2`
+key material lives outside the archive): the Cx/Senren/Nana/Riddle VM
+bytecode ciphers (per-title YuzKey/ControlBlock programs — porting the
+obfuscation VM is out of scope), Rhapsody's external filelist name
+resolution, ChainReaction's per-game plugin binaries, AdvHD `.ws2`
 scenario XOR (per-game, not in GARbro/akaibu either — no reference to
 port), Willplus cg-BMP pixel XOR (needs the sibling `params.dat`, a second
 file, out of the single-file adapter contract). Each surfaces as a typed
@@ -108,7 +110,7 @@ Plugins: static compilation with feature flags (`--features kirikiri,renpy`) for
 
 ```bash
 cargo build --release
-cargo test          # 67 tests across core/engines/cli
+cargo test          # 73 tests across core/engines/cli
 ./target/release/vnforge --help
 ```
 

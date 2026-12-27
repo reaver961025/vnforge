@@ -28,7 +28,7 @@ use vnforge_core::{
 };
 
 use crate::kirikiri_crypto::{
-    decrypt_entry, scheme_from_env, EntryKey, SCHEMES,
+    decrypt_entry, scheme_from_env, EntryKey,
 };
 
 /// 11 bytes, per krkr2 `XP3Mark1` + `XP3Mark2`.
@@ -302,7 +302,7 @@ fn file_bytes(arch: &Xp3Archive, file: &Xp3File) -> Result<Vec<u8>> {
     // (GARbro ICrypt semantics — decrypt the decompressed stream).
     if file.protect & 0x8000_0000 != 0 {
         let scheme = match scheme_from_env() {
-            Some(s) if SCHEMES.contains(&s.as_str()) => s,
+            Some(s) if crate::kirikiri_crypto::scheme_is_supported(&s) => s,
             Some(s) => {
                 return Err(VnforgeError::engine(
                     "kirikiri",
@@ -316,6 +316,12 @@ fn file_bytes(arch: &Xp3Archive, file: &Xp3File) -> Result<Vec<u8>> {
         };
         let key = EntryKey { hash: file.checksum, name: file.name.clone() };
         decrypt_entry(&scheme, &key, 0, &mut out)?;
+        // CzCrypt entry filter: some Cx-family games wrap the decrypted
+        // stream in a cZ container (AES-CBC + zlib). GARbro applies this
+        // after the byte cipher; non-cZ streams pass through untouched.
+        if let Some(decoded) = crate::kirikiri_cz::cz_filter(&out, file.uncompressed_size) {
+            out = decoded;
+        }
     }
     Ok(out)
 }
@@ -519,10 +525,16 @@ impl EngineAdapter for KirikiriAdapter {
                     let payload = if f.protect & 0x8000_0000 != 0 {
                         let scheme = scheme_from_env()
                             .ok_or_else(crate::kirikiri_crypto::missing_scheme_error)?;
+                        if !crate::kirikiri_crypto::scheme_is_supported(&scheme) {
+                            return Err(VnforgeError::engine(
+                                "kirikiri",
+                                format!("unknown XP3 crypt scheme `{scheme}`"),
+                            ));
+                        }
                         let key = EntryKey { hash: f.checksum, name: f.name.clone() };
                         let mut enc = new_bytes.clone();
                         crate::kirikiri_crypto::encrypt_entry(
-                            if SCHEMES.contains(&scheme.as_str()) { scheme.as_str() } else { return Err(VnforgeError::engine("kirikiri", format!("unknown XP3 crypt scheme `{scheme}`"))) },
+                            &scheme,
                             &key,
                             0,
                             &mut enc,
