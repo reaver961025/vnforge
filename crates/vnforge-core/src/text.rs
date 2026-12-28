@@ -35,16 +35,36 @@ impl TextEncoding {
     }
 
     /// Encode a Rust String back into this encoding (lossy where needed).
+    ///
+    /// The UTF-16 variants are encoded manually: `encoding_rs`'
+    /// `Encoding::encode` implements the WHATWG *output encoding*
+    /// semantics, which silently remap UTF-16LE/BE to UTF-8 (a
+    /// form-submission legacy) — `UTF_16LE.encode("AB")` yields
+    /// `[41, 42]`, not `[41, 00, 42, 00]`. std's `str::encode_utf16` emits
+    /// surrogate pairs for astral characters, and a Rust `str` can never
+    /// hold lone surrogates, so this path is error-free by construction.
     pub fn encode(self, text: &str) -> Vec<u8> {
-        let (cow, _had_errors, _replaced) = match self {
-            Self::ShiftJis => encoding_rs::SHIFT_JIS.encode(text),
-            Self::Utf8 => encoding_rs::UTF_8.encode(text),
-            Self::Utf16Le => encoding_rs::UTF_16LE.encode(text),
-            Self::Utf16Be => encoding_rs::UTF_16BE.encode(text),
-            Self::EucJp => encoding_rs::EUC_JP.encode(text),
-        };
-        cow.into_owned()
+        match self {
+            Self::Utf16Le => utf16_bytes(text, false),
+            Self::Utf16Be => utf16_bytes(text, true),
+            Self::ShiftJis => encoding_rs::SHIFT_JIS.encode(text).0.into_owned(),
+            Self::Utf8 => encoding_rs::UTF_8.encode(text).0.into_owned(),
+            Self::EucJp => encoding_rs::EUC_JP.encode(text).0.into_owned(),
+        }
     }
+}
+
+/// Encode `text` as UTF-16 code units in the requested byte order.
+fn utf16_bytes(text: &str, big_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        if big_endian {
+            out.extend_from_slice(&unit.to_be_bytes());
+        } else {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out
 }
 
 /// One extracted translatable string.
@@ -127,6 +147,37 @@ mod tests {
         let enc = TextEncoding::ShiftJis;
         let bytes = enc.encode("こんにちは");
         assert_eq!(enc.decode(&bytes), "こんにちは");
+    }
+
+    #[test]
+    fn utf16_encode_is_real_utf16_not_output_encoding() {
+        // Regression: encoding_rs' `Encoding::encode` applies WHATWG
+        // *output encoding* semantics (UTF-16 -> UTF-8); the core must
+        // encode actual UTF-16 code units.
+        let le = TextEncoding::Utf16Le.encode("AB");
+        assert_eq!(le, b"A\x00B\x00");
+        let be = TextEncoding::Utf16Be.encode("AB");
+        assert_eq!(be, b"\x00A\x00B");
+    }
+
+    #[test]
+    fn utf16_roundtrip_with_surrogate_pairs() {
+        // ASCII + BMP kana + one astral char (surrogate pair, 2 units).
+        let text = "ABこんにちは𠀀";
+        let le = TextEncoding::Utf16Le.encode(text);
+        assert_eq!(le.len(), (2 + 5 + 2) * 2);
+        assert_eq!(TextEncoding::Utf16Le.decode(&le), text);
+        let be = TextEncoding::Utf16Be.encode(text);
+        assert_eq!(TextEncoding::Utf16Be.decode(&be), text);
+        // astral char encodes as a proper surrogate pair (0xD840 0xDC00)
+        let tail = &le[le.len() - 4..];
+        assert_eq!(tail, &[0x40, 0xD8, 0x00, 0xDC]);
+    }
+
+    #[test]
+    fn utf16_encode_of_empty_string_is_empty() {
+        assert!(TextEncoding::Utf16Le.encode("").is_empty());
+        assert!(TextEncoding::Utf16Be.encode("").is_empty());
     }
 
     #[test]

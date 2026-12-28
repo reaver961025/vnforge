@@ -233,18 +233,6 @@ fn parse_pool(g: &Gsce) -> Result<(Vec<PoolEntry>, usize)> {
     Ok((entries, tail_start))
 }
 
-/// `TextEncoding::Utf16Le::encode` currently produces UTF-8 (an
-/// `encoding_rs::Encoding::encode` quirk for the UTF-16 variants that
-/// `vnforge-core` delegates to) — encode UTF-16LE locally instead.
-/// Reported; core is intentionally not touched from this engine pass.
-fn encode_utf16le(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() * 2);
-    for unit in text.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out
-}
-
 fn entry_text(g: &Gsce, e: &PoolEntry) -> TextEntry {
     let bytes = &g.data[e.str_at..e.str_at + e.str_len];
     let encoding = if g.encoding == 1 {
@@ -278,7 +266,7 @@ fn rebuild_gsce(g: &Gsce, entries: &[PoolEntry], tail_start: usize, translations
         let bytes = match tr {
             Some(t) => {
                 let encoded = if g.encoding == 1 {
-                    encode_utf16le(t)
+                    TextEncoding::Utf16Le.encode(t)
                 } else {
                     encoding.encode(t)
                 };
@@ -514,7 +502,7 @@ mod tests {
         // Synthetic UTF-16 GSCE (encoding flag 1) exercising the second
         // length-unit branch: len is in code units (bytes = len*2).
         let text = "テスト本文。";
-        let bytes = encode_utf16le(text);
+        let bytes = TextEncoding::Utf16Le.encode(text);
         let mut pool = Vec::new();
         pool.extend_from_slice(&7i32.to_le_bytes());
         pool.extend_from_slice(&((bytes.len() / 2) as u32).to_le_bytes());

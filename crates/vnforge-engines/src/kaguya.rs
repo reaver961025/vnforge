@@ -42,28 +42,6 @@ fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> Vn
 const MSG_MAGIC: &[u8; 13] = b"[SCR-MESSAGE]";
 const LINK6_MAGIC: &[u8; 5] = b"LINK6";
 
-/// Correct UTF-16LE encoder (astral chars as surrogate pairs). NOTE:
-/// `vnforge_core::TextEncoding::Utf16Le::encode` goes through
-/// `encoding_rs::Encoding::encode`, which uses the WHATWG *output
-/// encoding* — UTF-8 for UTF-16 — so it cannot be used here; the fix
-/// belongs to the core (reported in the README notes), the workaround
-/// stays engine-local.
-fn utf16le_encode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() * 2);
-    for c in s.chars() {
-        let u = c as u32;
-        if u <= 0xFFFF {
-            out.extend_from_slice(&(u as u16).to_le_bytes());
-        } else {
-            let v = u - 0x10000;
-            let hi = 0xD800 + (v >> 10);
-            let lo = 0xDC00 + (v & 0x3FF);
-            out.extend_from_slice(&hi.to_le_bytes());
-            out.extend_from_slice(&lo.to_le_bytes());
-        }
-    }
-    out
-}
 
 fn le16(b: &[u8], off: usize) -> Result<u16> {
     let s = b
@@ -543,7 +521,7 @@ impl EngineAdapter for KaguyaAdapter {
                     let chunk_start = out.len();
                     out.extend_from_slice(&0u32.to_le_bytes());
                     out.extend_from_slice(&c.flags);
-                    let name_bytes = utf16le_encode(&c.name);
+                    let name_bytes = vnforge_core::TextEncoding::Utf16Le.encode(&c.name);
                     out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
                     out.extend_from_slice(&name_bytes);
                     out.extend_from_slice(&payload);
