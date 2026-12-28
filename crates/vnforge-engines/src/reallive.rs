@@ -82,7 +82,9 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -533,7 +535,8 @@ fn parse_header(data: &[u8]) -> Result<Header> {
                 let meta_offset = (i32_at(data, 0x14)? + i32_at(data, 0x1c)?).max(0) as usize;
                 if meta_offset != code_offset && meta_offset + 8 <= data.len() {
                     let meta_len = i32_at(data, meta_offset).ok().unwrap_or(0);
-                    let id_len = (i32_at(data, meta_offset + 4).ok().unwrap_or(0) + 1).max(0) as usize;
+                    let id_len =
+                        (i32_at(data, meta_offset + 4).ok().unwrap_or(0) + 1).max(0) as usize;
                     if meta_len >= id_len as i32 + 17 {
                         data.get(meta_offset + id_len + 16)
                             .and_then(|&c| Nls::from_rldev(c))
@@ -629,13 +632,23 @@ fn decode_block<'a>(data: &'a [u8], header: &Header, xor2: Option<&Xor2Key>) -> 
     let code = match header.magic {
         BlockMagic::V2Plain | BlockMagic::V1Plain => data
             .get(header.code_offset..header.code_offset + header.code_len)
-            .ok_or_else(|| bad(header.code_offset as u64, "code within file", "out of bounds"))?
+            .ok_or_else(|| {
+                bad(
+                    header.code_offset as u64,
+                    "code within file",
+                    "out of bounds",
+                )
+            })?
             .to_vec(),
         BlockMagic::V2Packed | BlockMagic::V1Packed => {
             let packed = data
                 .get(header.code_offset..(header.code_offset + header.packed_len).min(data.len()))
                 .ok_or_else(|| {
-                    bad(header.code_offset as u64, "packed code within file", "out of bounds")
+                    bad(
+                        header.code_offset as u64,
+                        "packed code within file",
+                        "out of bounds",
+                    )
                 })?;
             decompress_packed(packed, header.code_len)?
         }
@@ -1096,7 +1109,10 @@ impl<'a> Reader<'a> {
         let end = end.min(self.data.len());
         self.pos = end;
         if end > start {
-            self.text_spans.push(TextSpan { start, len: end - start });
+            self.text_spans.push(TextSpan {
+                start,
+                len: end - start,
+            });
         }
     }
 
@@ -1116,9 +1132,7 @@ impl<'a> Reader<'a> {
             None
         };
         match flow {
-            Some(Flow::Goto) => {
-                self.run_parser(|p| p.read_i32().map(|_| ()))
-            }
+            Some(Flow::Goto) => self.run_parser(|p| p.read_i32().map(|_| ())),
             Some(Flow::GotoIf) => {
                 if self.at(0) == b'(' {
                     self.pos += 1;
@@ -1460,8 +1474,7 @@ fn decompress_first_level(data: &[u8], header: &Header) -> Option<Vec<u8>> {
         ),
         BlockMagic::V2Packed | BlockMagic::V1Packed => {
             let packed = data.get(
-                header.code_offset
-                    ..(header.code_offset + header.packed_len).min(data.len()),
+                header.code_offset..(header.code_offset + header.packed_len).min(data.len()),
             )?;
             decompress_packed(packed, header.code_len).ok()
         }
@@ -1485,9 +1498,7 @@ fn read_u32(b: &[u8], at: usize) -> Result<u32> {
 }
 
 fn stream_next(input: &[u8], at: &mut usize, what: &str) -> Result<u8> {
-    let byte = *input
-        .get(*at)
-        .ok_or_else(|| bad(*at as u64, what, "EOF"))?;
+    let byte = *input.get(*at).ok_or_else(|| bad(*at as u64, what, "EOF"))?;
     *at += 1;
     Ok(byte)
 }
@@ -1525,7 +1536,11 @@ fn decode_pdt(bytes: &[u8]) -> Result<PdtImage> {
             pixel[3] = alpha;
         }
     }
-    Ok(PdtImage { width, height, rgba })
+    Ok(PdtImage {
+        width,
+        height,
+        rgba,
+    })
 }
 
 fn decode_pdt10_colours(input: &[u8], pixels: usize) -> Result<Vec<u8>> {
@@ -1695,9 +1710,10 @@ fn png_write(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
         raw.push(0); // filter: none
         let start = y * width as usize * 4;
         let end = start + width as usize * 4;
-        raw.extend_from_slice(rgba.get(start..end).ok_or_else(|| {
-            bad(0, "row within pixel buffer", "out of bounds")
-        })?);
+        raw.extend_from_slice(
+            rgba.get(start..end)
+                .ok_or_else(|| bad(0, "row within pixel buffer", "out of bounds"))?,
+        );
     }
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     z.write_all(&raw)
@@ -1775,7 +1791,10 @@ impl EngineAdapter for RealliveAdapter {
                 if ok {
                     return Some(Detection::certain(
                         "reallive",
-                        vec![format!("PDT magic `{}.\\0\\0\\0` at offset 0", String::from_utf8_lossy(&head[..5]))],
+                        vec![format!(
+                            "PDT magic `{}.\\0\\0\\0` at offset 0",
+                            String::from_utf8_lossy(&head[..5])
+                        )],
                     ));
                 }
             }
@@ -1906,7 +1925,7 @@ impl EngineAdapter for RealliveAdapter {
                     id: format!("{name}:{}", span.start),
                     source: text,
                     context: Some(format!(
-                        "textout #{k} in {name} (compiler v{}, {} bytes at {:#x}, nls: {})" ,
+                        "textout #{k} in {name} (compiler v{}, {} bytes at {:#x}, nls: {})",
                         header.compiler_version,
                         span.len,
                         span.start,
@@ -1998,9 +2017,9 @@ impl EngineAdapter for RealliveAdapter {
             }
             std::fs::write(output, out).map_err(|e| VnforgeError::io(output, e))?;
         } else {
-            let (_, block) = rebuilt.first().ok_or_else(|| {
-                VnforgeError::engine("reallive", "no scenarios to rebuild")
-            })?;
+            let (_, block) = rebuilt
+                .first()
+                .ok_or_else(|| VnforgeError::engine("reallive", "no scenarios to rebuild"))?;
             std::fs::write(output, block).map_err(|e| VnforgeError::io(output, e))?;
         }
         Ok(())
@@ -2113,7 +2132,10 @@ mod tests {
         };
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
-        assert_eq!(&code[span.start..span.start + span.len], b"Hello, RealLive!");
+        assert_eq!(
+            &code[span.start..span.start + span.len],
+            b"Hello, RealLive!"
+        );
     }
 
     #[test]
@@ -2140,7 +2162,9 @@ mod tests {
             let same_size = entry.source.chars().take(4).collect::<String>();
             map.insert(entry.id.clone(), same_size);
         }
-        RealliveAdapter.repack(&fixture("seen.txt"), &map, &out).unwrap();
+        RealliveAdapter
+            .repack(&fixture("seen.txt"), &map, &out)
+            .unwrap();
         let entries2 = RealliveAdapter.extract_text(&out).unwrap();
         assert_eq!(entries.len(), entries2.len());
         for (a, b) in entries.iter().zip(entries2.iter()) {
@@ -2153,10 +2177,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("bad.bin");
         std::fs::write(&p, b"KPRX\x01\x02\x03\x04\x05\x06\x07\x08").unwrap();
-        assert!(matches!(
-            RealliveAdapter.probe(&p),
-            None
-        ));
+        assert!(matches!(RealliveAdapter.probe(&p), None));
         let err = scenarios_of(&std::fs::read(&p).unwrap()).unwrap_err();
         assert!(matches!(err, VnforgeError::Parse { .. }));
     }
@@ -2177,7 +2198,11 @@ mod tests {
         assert!(known_xor2_key("KEY\\CLANNAD_FV").is_some());
         assert!(known_xor2_key("unknown title").is_none());
         assert_eq!(
-            parse_hex_key("af2ffb6baf30771787 48fe2c681ab9f0".replace(' ', "").as_str()),
+            parse_hex_key(
+                "af2ffb6baf30771787 48fe2c681ab9f0"
+                    .replace(' ', "")
+                    .as_str()
+            ),
             Some([
                 0xaf, 0x2f, 0xfb, 0x6b, 0xaf, 0x30, 0x77, 0x17, 0x87, 0x48, 0xfe, 0x2c, 0x68, 0x1a,
                 0xb9, 0xf0

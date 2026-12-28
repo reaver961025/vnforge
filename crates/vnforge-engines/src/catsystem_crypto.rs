@@ -22,7 +22,10 @@ pub struct MersenneTwister {
 
 impl MersenneTwister {
     pub fn new(seed: u32) -> Self {
-        let mut tw = MersenneTwister { mt: [0; 624], mti: 624 };
+        let mut tw = MersenneTwister {
+            mt: [0; 624],
+            mti: 624,
+        };
         tw.srand(seed);
         tw
     }
@@ -40,15 +43,13 @@ impl MersenneTwister {
         if self.mti >= 624 {
             for kk in 0..624 - 397 {
                 let y = (self.mt[kk] & 0x8000_0000) | (self.mt[kk + 1] & 0x7FFF_FFFF);
-                self.mt[kk] = self.mt[kk + 397]
-                    ^ (y >> 1)
-                    ^ if y & 1 != 0 { 0x9908_B0DF } else { 0 };
+                self.mt[kk] =
+                    self.mt[kk + 397] ^ (y >> 1) ^ if y & 1 != 0 { 0x9908_B0DF } else { 0 };
             }
             for kk in 624 - 397..623 {
                 let y = (self.mt[kk] & 0x8000_0000) | (self.mt[kk + 1] & 0x7FFF_FFFF);
-                self.mt[kk] = self.mt[kk - (624 - 397)]
-                    ^ (y >> 1)
-                    ^ if y & 1 != 0 { 0x9908_B0DF } else { 0 };
+                self.mt[kk] =
+                    self.mt[kk - (624 - 397)] ^ (y >> 1) ^ if y & 1 != 0 { 0x9908_B0DF } else { 0 };
             }
             let y = (self.mt[623] & 0x8000_0000) | (self.mt[0] & 0x7FFF_FFFF);
             self.mt[623] = self.mt[396] ^ (y >> 1) ^ if y & 1 != 0 { 0x9908_B0DF } else { 0 };
@@ -73,9 +74,24 @@ pub struct Blowfish {
 }
 
 const P_INIT: [u32; 18] = [
-    0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344, 0xa409_3822, 0x299f_31d0,
-    0x082e_fa98, 0xec4e_6c89, 0x4528_21e6, 0x38d0_1377, 0xbe54_66cf, 0x34e9_0c6c,
-    0xc0ac_29b7, 0xc97c_50dd, 0x3f84_d5b5, 0xb547_0917, 0x9216_d5d9, 0x8979_fb1b,
+    0x243f_6a88,
+    0x85a3_08d3,
+    0x1319_8a2e,
+    0x0370_7344,
+    0xa409_3822,
+    0x299f_31d0,
+    0x082e_fa98,
+    0xec4e_6c89,
+    0x4528_21e6,
+    0x38d0_1377,
+    0xbe54_66cf,
+    0x34e9_0c6c,
+    0xc0ac_29b7,
+    0xc97c_50dd,
+    0x3f84_d5b5,
+    0xb547_0917,
+    0x9216_d5d9,
+    0x8979_fb1b,
 ];
 
 include!("blowfish_sboxes.rs");
@@ -88,7 +104,10 @@ impl std::fmt::Debug for Blowfish {
 
 impl Blowfish {
     pub fn new(key: &[u8]) -> Self {
-        let mut bf = Blowfish { p: P_INIT, s: SBOXES };
+        let mut bf = Blowfish {
+            p: P_INIT,
+            s: SBOXES,
+        };
         let mut j = 0usize;
         for p in bf.p.iter_mut() {
             let mut data: u32 = 0;
@@ -169,8 +188,7 @@ impl Blowfish {
     }
 }
 
-const ALPHABET: &[u8] =
-    b"zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA";
+const ALPHABET: &[u8] = b"zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA";
 
 /// GARbro DecipherName: letter substitution over the 52-char alphabet,
 /// keyed by the per-entry name key. Involutive — encipher == decipher.
@@ -197,8 +215,9 @@ pub fn decipher_name(name: &mut [u8], name_key: u32) {
 /// Read the per-game main key from `VNFORGE_CATSYSTEM_KEY` (hex u32).
 pub fn main_key_from_env() -> Result<u32> {
     match std::env::var("VNFORGE_CATSYSTEM_KEY") {
-        Ok(v) => u32::from_str_radix(v.trim(), 16)
-            .map_err(|_| VnforgeError::engine("catsystem", "VNFORGE_CATSYSTEM_KEY must be a hex u32")),
+        Ok(v) => u32::from_str_radix(v.trim(), 16).map_err(|_| {
+            VnforgeError::engine("catsystem", "VNFORGE_CATSYSTEM_KEY must be a hex u32")
+        }),
         Err(_) => Err(VnforgeError::engine(
             "catsystem",
             "encrypted CatSystem2 archive: per-game main key required \

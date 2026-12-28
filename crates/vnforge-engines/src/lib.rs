@@ -12,63 +12,66 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "artemis")]
+pub mod artemis;
+#[cfg(feature = "buriko")]
+pub mod buriko;
+#[cfg(feature = "catsystem")]
+pub mod catsystem;
 #[cfg(feature = "kirikiri")]
 pub mod kirikiri;
 #[cfg(feature = "kirikiri")]
 #[path = "kirikiri_crypto.rs"]
 mod kirikiri_crypto;
 #[cfg(feature = "kirikiri")]
-#[path = "kirikiri_scheme_tables.rs"]
-mod kirikiri_scheme_tables;
-#[cfg(feature = "kirikiri")]
 #[path = "kirikiri_cz.rs"]
 mod kirikiri_cz;
-#[cfg(feature = "renpy")]
-pub mod renpy;
-#[cfg(feature = "yuris")]
-pub mod yuris;
+#[cfg(feature = "kirikiri")]
+#[path = "kirikiri_scheme_tables.rs"]
+mod kirikiri_scheme_tables;
+#[cfg(feature = "link6")]
+pub mod link6;
+#[cfg(feature = "majiro")]
+pub mod majiro;
 #[cfg(feature = "nscripter")]
 pub mod nscripter;
 #[cfg(feature = "nscripter")]
 #[path = "nscripter_crypto.rs"]
 mod nscripter_crypto;
-#[cfg(feature = "artemis")]
-pub mod artemis;
-#[cfg(feature = "majiro")]
-pub mod majiro;
-#[cfg(feature = "buriko")]
-pub mod buriko;
-#[cfg(feature = "link6")]
-pub mod link6;
-#[cfg(feature = "catsystem")]
-pub mod catsystem;
 #[cfg(feature = "qlie")]
 pub mod qlie;
+#[cfg(feature = "renpy")]
+pub mod renpy;
+#[cfg(feature = "yuris")]
+pub mod yuris;
 
+#[cfg(feature = "ai6win")]
+pub mod ai6win;
+#[cfg(feature = "ain")]
+pub mod ain;
+#[cfg(feature = "alk")]
+pub mod alk;
 #[cfg(feature = "bgi")]
 pub mod bgi;
 #[cfg(feature = "eushully")]
 pub mod eushully;
-#[cfg(feature = "malie")]
-pub mod malie;
-#[cfg(feature = "liar")]
-pub mod liar;
-#[cfg(feature = "ai6win")]
-pub mod ai6win;
-#[cfg(feature = "alk")]
-pub mod alk;
 #[cfg(feature = "keypak")]
 pub mod keypak;
+#[cfg(feature = "liar")]
+pub mod liar;
 #[cfg(feature = "livemaker")]
 pub mod livemaker;
+#[cfg(any(feature = "livemaker", feature = "lsb"))]
+#[path = "livemaker_scramble.rs"]
+pub(crate) mod livemaker_scramble;
+#[cfg(feature = "lsb")]
+pub mod lsb;
+#[cfg(feature = "malie")]
+pub mod malie;
 #[cfg(feature = "reallive")]
 pub mod reallive;
 #[cfg(feature = "siglus")]
 pub mod siglus;
-#[cfg(feature = "ain")]
-pub mod ain;
-#[cfg(feature = "lsb")]
-pub mod lsb;
 
 use std::sync::Arc;
 

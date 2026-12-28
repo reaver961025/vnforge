@@ -85,12 +85,16 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 }
 
 fn be16(b: &[u8], off: usize) -> Result<u16> {
-    let s = b.get(off..off + 2).ok_or_else(|| bad(off as u64, "be16", "EOF"))?;
+    let s = b
+        .get(off..off + 2)
+        .ok_or_else(|| bad(off as u64, "be16", "EOF"))?;
     Ok(u16::from_be_bytes(s.try_into().unwrap()))
 }
 
 fn be32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "be32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "be32", "EOF"))?;
     Ok(u32::from_be_bytes(s.try_into().unwrap()))
 }
 
@@ -111,7 +115,9 @@ fn parse_nsa(data: &[u8]) -> Result<Vec<NsaEntry>> {
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         // NUL-terminated cp932 name.
-        let rest = data.get(pos..).ok_or_else(|| bad(pos as u64, "entry name", "EOF"))?;
+        let rest = data
+            .get(pos..)
+            .ok_or_else(|| bad(pos as u64, "entry name", "EOF"))?;
         let nul = rest
             .iter()
             .position(|&b| b == 0)
@@ -287,9 +293,10 @@ impl EngineAdapter for NscripterAdapter {
             if head.len() >= 4 {
                 let count = u16::from_be_bytes([head[0], head[1]]);
                 if count > 0 && count <= 4096 {
-                    return Some(Detection::certain("nscripter", vec![
-                        format!("be16 entry count {count} + `{}` extension", ext),
-                    ]));
+                    return Some(Detection::certain(
+                        "nscripter",
+                        vec![format!("be16 entry count {count} + `{}` extension", ext)],
+                    ));
                 }
             }
             return Some(Detection::heuristic(
@@ -349,9 +356,7 @@ impl EngineAdapter for NscripterAdapter {
             } else {
                 raw
             };
-            let name_bytes = encoding_rs::SHIFT_JIS
-                .encode(&e.name)
-                .0;
+            let name_bytes = encoding_rs::SHIFT_JIS.encode(&e.name).0;
             out_index.extend_from_slice(&name_bytes);
             out_index.push(0);
             out_index.push(0); // compression: none
@@ -427,7 +432,9 @@ mod tests {
         NscripterAdapter
             .repack(&fixture("nscripter.nsa"), &map, &out)
             .unwrap();
-        let rep = NscripterAdapter.unpack(&out, &dir.path().join("u2")).unwrap();
+        let rep = NscripterAdapter
+            .unpack(&out, &dir.path().join("u2"))
+            .unwrap();
         assert_eq!(rep.files, 3);
         let raw = std::fs::read(dir.path().join("u2/0.ks")).unwrap();
         let (text, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
@@ -437,7 +444,9 @@ mod tests {
 
     #[test]
     fn extract_text_and_lzss() {
-        let entries = NscripterAdapter.extract_text(&fixture("nscripter.nsa")).unwrap();
+        let entries = NscripterAdapter
+            .extract_text(&fixture("nscripter.nsa"))
+            .unwrap();
         // 0.ks line 1 is SJIS 「first line」 — quoted, so detected as text.
         assert!(entries.iter().any(|e| e.id == "0.ks:1"));
         assert!(entries.iter().all(|e| e.encoding == TextEncoding::ShiftJis));
@@ -468,7 +477,10 @@ mod tests {
         // 1. missing password → typed Engine error naming the env var.
         std::env::remove_var("VNFORGE_NSCRYPTER_KEY");
         let err = NscripterAdapter
-            .unpack(&fixture("nscripter_enc.nsa"), tempfile::tempdir().unwrap().path())
+            .unpack(
+                &fixture("nscripter_enc.nsa"),
+                tempfile::tempdir().unwrap().path(),
+            )
             .unwrap_err();
         match &err {
             VnforgeError::Engine { engine, message } => {
@@ -480,7 +492,10 @@ mod tests {
         // 2. wrong password → typed Engine error.
         std::env::set_var("VNFORGE_NSCRYPTER_KEY", "wrong-password");
         let err = NscripterAdapter
-            .unpack(&fixture("nscripter_enc.nsa"), tempfile::tempdir().unwrap().path())
+            .unpack(
+                &fixture("nscripter_enc.nsa"),
+                tempfile::tempdir().unwrap().path(),
+            )
             .unwrap_err();
         match &err {
             VnforgeError::Engine { engine, message } => {
@@ -503,7 +518,9 @@ mod tests {
         assert_eq!(lz.len(), 1500);
         assert!(lz.iter().all(|&b| b == b'B'));
         // 4. extract_text sees the decrypted scripts.
-        let entries = NscripterAdapter.extract_text(&fixture("nscripter_enc.nsa")).unwrap();
+        let entries = NscripterAdapter
+            .extract_text(&fixture("nscripter_enc.nsa"))
+            .unwrap();
         assert!(entries.iter().any(|e| e.id == "0.ks:1"));
         // 5. repack with translations: output must be an encrypted NSA
         //    that decrypts back with the same password and carries the text.
@@ -518,7 +535,9 @@ mod tests {
             parse_nsa(&raw).is_err(),
             "repacked encrypted NSA must not parse as plaintext"
         );
-        let rep = NscripterAdapter.unpack(&out, &dir.path().join("u2")).unwrap();
+        let rep = NscripterAdapter
+            .unpack(&out, &dir.path().join("u2"))
+            .unwrap();
         assert_eq!(rep.files, 3);
         let body = std::fs::read(dir.path().join("u2/0.ks")).unwrap();
         let (text2, _, _) = encoding_rs::SHIFT_JIS.decode(&body);
@@ -527,12 +546,15 @@ mod tests {
         // 6. plain fixture: env var set, but a plain NSA repacks plaintext.
         let out_plain = dir.path().join("plain.nsa");
         NscripterAdapter
-            .repack(&fixture("nscripter.nsa"), &TranslationMap::new(), &out_plain)
+            .repack(
+                &fixture("nscripter.nsa"),
+                &TranslationMap::new(),
+                &out_plain,
+            )
             .unwrap();
         let a = std::fs::read(fixture("nscripter.nsa")).unwrap();
         let b = std::fs::read(out_plain).unwrap();
         assert_eq!(a, b, "plain repack stays plaintext");
         std::env::remove_var("VNFORGE_NSCRYPTER_KEY");
     }
-
 }

@@ -33,7 +33,9 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -118,21 +120,28 @@ fn parse_sys_ini(data: &[u8]) -> Result<SysIni> {
     let (table, _prologue): (Vec<u8>, usize) = if data.starts_with(b"S4AC") {
         let packed_size = le32(data, 0x114)? as usize;
         (
-            lzss_unpack(data.get(0x118..0x118 + packed_size).ok_or_else(|| {
-                bad(0x114, "packed index within file", "out of bounds")
-            })?)?,
+            lzss_unpack(
+                data.get(0x118..0x118 + packed_size)
+                    .ok_or_else(|| bad(0x114, "packed index within file", "out of bounds"))?,
+            )?,
             0,
         )
     } else if data.starts_with(b"S4IC") || data.starts_with(b"S3IC") {
         let packed_size = le32(data, 0x134)? as usize;
         (
-            lzss_unpack(data.get(0x138..0x138 + packed_size).ok_or_else(|| {
-                bad(0x134, "packed index within file", "out of bounds")
-            })?)?,
+            lzss_unpack(
+                data.get(0x138..0x138 + packed_size)
+                    .ok_or_else(|| bad(0x134, "packed index within file", "out of bounds"))?,
+            )?,
             0,
         )
     } else if data.starts_with(b"S3IN") {
-        (data.get(0x12C..).ok_or_else(|| bad(0x12C, "raw index", "EOF"))?.to_vec(), 0)
+        (
+            data.get(0x12C..)
+                .ok_or_else(|| bad(0x12C, "raw index", "EOF"))?
+                .to_vec(),
+            0,
+        )
     } else {
         return Err(bad(0, "S4AC/S4IC/S3IC/S3IN magic", "other bytes"));
     };
@@ -220,14 +229,12 @@ fn entries_for(alf: &Path) -> Result<(Vec<AlfEntry>, Vec<u8>)> {
         .iter()
         .find(|(n, _)| n.to_uppercase() == key)
         .map(|(_, list)| list);
-    let list: Vec<AlfEntry> = found
-        .cloned()
-        .ok_or_else(|| {
-            VnforgeError::engine(
-                "eushully",
-                format!("index has no entry list for `{}`", alf_name),
-            )
-        })?;
+    let list: Vec<AlfEntry> = found.cloned().ok_or_else(|| {
+        VnforgeError::engine(
+            "eushully",
+            format!("index has no entry list for `{}`", alf_name),
+        )
+    })?;
     let data = std::fs::read(alf).map_err(|e| VnforgeError::io(alf, e))?;
     Ok((list, data))
 }
@@ -275,7 +282,10 @@ impl EngineAdapter for EushullyAdapter {
         {
             return Some(Detection::certain(
                 "eushully",
-                vec![format!("Eushully INI magic `{}` at offset 0", String::from_utf8_lossy(&head))],
+                vec![format!(
+                    "Eushully INI magic `{}` at offset 0",
+                    String::from_utf8_lossy(&head)
+                )],
             ));
         }
         None
@@ -384,7 +394,10 @@ mod tests {
             .unwrap();
         assert_eq!(rep.files, 2);
         let txt = std::fs::read(dir.path().join("ev01.txt")).unwrap();
-        assert_eq!(txt, TextEncoding::ShiftJis.encode("「エウシュリー」のテスト。"));
+        assert_eq!(
+            txt,
+            TextEncoding::ShiftJis.encode("「エウシュリー」のテスト。")
+        );
         let png = std::fs::read(dir.path().join("bg01.png")).unwrap();
         assert_eq!(png, b"\x89PNG-fake-alf");
         std::env::remove_var("VNFORGE_EUSHULLY_INDEX");

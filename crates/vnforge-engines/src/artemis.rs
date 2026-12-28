@@ -50,13 +50,17 @@ struct PfsArchive {
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
 #[allow(dead_code)] // reader kept for future pf2 support
 fn le16(b: &[u8], off: usize) -> Result<u16> {
-    let s = b.get(off..off + 2).ok_or_else(|| bad(off as u64, "u16", "EOF"))?;
+    let s = b
+        .get(off..off + 2)
+        .ok_or_else(|| bad(off as u64, "u16", "EOF"))?;
     Ok(u16::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -95,7 +99,11 @@ fn parse_pf(data: &[u8], version: u8) -> Result<PfsArchive> {
         let offset = le32(index, name_off)? as u64;
         let size = le32(index, name_off + 4)? as u64;
         if offset + size > data.len() as u64 {
-            return Err(bad((7 + name_off) as u64, "entry within file", "out of bounds"));
+            return Err(bad(
+                (7 + name_off) as u64,
+                "entry within file",
+                "out of bounds",
+            ));
         }
         entries.push(PfsEntry {
             name: name.into_owned(),
@@ -156,7 +164,11 @@ fn parse_pf2(data: &[u8]) -> Result<PfsArchive> {
         let offset = le32(index, name_off)? as u64;
         let size = le32(index, name_off + 4)? as u64;
         if offset + size > data.len() as u64 {
-            return Err(bad((7 + name_off) as u64, "entry within file", "out of bounds"));
+            return Err(bad(
+                (7 + name_off) as u64,
+                "entry within file",
+                "out of bounds",
+            ));
         }
         entries.push(PfsEntry {
             name: name.into_owned(),
@@ -189,7 +201,11 @@ fn text_entries(data: &[u8], arc: &PfsArchive) -> Result<Vec<TextEntry>> {
         }
         let bytes = entry_bytes(data, arc, e)?;
         let (text, _, had_errors) = encoding_rs::UTF_8.decode(&bytes);
-        let enc = if had_errors { TextEncoding::ShiftJis } else { TextEncoding::Utf8 };
+        let enc = if had_errors {
+            TextEncoding::ShiftJis
+        } else {
+            TextEncoding::Utf8
+        };
         let (text, _) = if had_errors {
             let (t2, _, _) = encoding_rs::SHIFT_JIS.decode(&bytes);
             (t2.into_owned(), enc)
@@ -219,7 +235,10 @@ impl EngineAdapter for ArtemisAdapter {
 
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 3);
-        if head.len() >= 3 && &head[..2] == b"pf" && (head[2] == b'2' || head[2] == b'6' || head[2] == b'8') {
+        if head.len() >= 3
+            && &head[..2] == b"pf"
+            && (head[2] == b'2' || head[2] == b'6' || head[2] == b'8')
+        {
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -278,7 +297,11 @@ impl EngineAdapter for ArtemisAdapter {
                 let id_prefix = format!("{}:", e.name);
                 if translations.keys().any(|k| k.starts_with(&id_prefix)) {
                     let (text, _, had_errors) = encoding_rs::UTF_8.decode(&bytes);
-                    let enc = if had_errors { TextEncoding::ShiftJis } else { TextEncoding::Utf8 };
+                    let enc = if had_errors {
+                        TextEncoding::ShiftJis
+                    } else {
+                        TextEncoding::Utf8
+                    };
                     let (text, _) = if had_errors {
                         let (t2, _, _) = encoding_rs::SHIFT_JIS.decode(&bytes);
                         (t2.into_owned(), enc)
@@ -402,7 +425,9 @@ mod tests {
 
     #[test]
     fn extract_text() {
-        let entries = ArtemisAdapter.extract_text(&fixture("artemis.pfs")).unwrap();
+        let entries = ArtemisAdapter
+            .extract_text(&fixture("artemis.pfs"))
+            .unwrap();
         assert!(entries.iter().any(|e| e.id == "data/scenario.txt:1"));
     }
 

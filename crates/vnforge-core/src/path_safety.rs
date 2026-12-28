@@ -47,9 +47,7 @@ pub fn safe_entry_path(name: &str) -> std::result::Result<PathBuf, SafePathError
         match comp {
             Component::Normal(part) => out.push(part),
             Component::CurDir => continue, // `.` is harmless, drop it
-            Component::ParentDir => {
-                return Err(SafePathError::Traversal(name.to_string()))
-            }
+            Component::ParentDir => return Err(SafePathError::Traversal(name.to_string())),
             _ => return Err(SafePathError::Absolute(name.to_string())),
         }
     }
@@ -65,8 +63,14 @@ mod tests {
 
     #[test]
     fn accepts_normal_names() {
-        assert_eq!(safe_entry_path("bg/image.jpg").unwrap(), PathBuf::from("bg/image.jpg"));
-        assert_eq!(safe_entry_path("bg\\image.jpg").unwrap(), PathBuf::from("bg/image.jpg"));
+        assert_eq!(
+            safe_entry_path("bg/image.jpg").unwrap(),
+            PathBuf::from("bg/image.jpg")
+        );
+        assert_eq!(
+            safe_entry_path("bg\\image.jpg").unwrap(),
+            PathBuf::from("bg/image.jpg")
+        );
         assert_eq!(safe_entry_path("./a.png").unwrap(), PathBuf::from("a.png"));
     }
 

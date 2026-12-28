@@ -47,7 +47,9 @@ const RECORD_SIZE_V1: usize = 0x28;
 const KEY_ENTRY: &[u8] = b"__key__.dat\0";
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -80,7 +82,10 @@ fn parse_int(data: &[u8]) -> Result<IntArchive> {
     // Encrypted Frontwing archives: first record is __key__.dat; its size
     // field (first record +0x44) carries the Blowfish-key seed. The
     // per-game main key (for names) comes from the environment.
-    if data.get(8..8 + KEY_ENTRY.len()).is_some_and(|s| s.starts_with(KEY_ENTRY)) {
+    if data
+        .get(8..8 + KEY_ENTRY.len())
+        .is_some_and(|s| s.starts_with(KEY_ENTRY))
+    {
         return parse_int_encrypted(data, count);
     }
     // Try v2 (0x40 names) then legacy v1 (0x20 names) — GarEx probe order.
@@ -112,7 +117,10 @@ fn parse_int(data: &[u8]) -> Result<IntArchive> {
             });
         }
         if ok && entries.len() == count {
-            return Ok(IntArchive { entries, blowfish: None });
+            return Ok(IntArchive {
+                entries,
+                blowfish: None,
+            });
         }
     }
     Err(bad(8, "INT directory records", "no valid layout"))
@@ -342,7 +350,9 @@ mod tests {
 
     #[test]
     fn extract_text() {
-        let entries = CatsystemAdapter.extract_text(&fixture("catsystem.int")).unwrap();
+        let entries = CatsystemAdapter
+            .extract_text(&fixture("catsystem.int"))
+            .unwrap();
         assert!(entries.iter().any(|e| e.id == "00Start.cst:1"));
         assert!(entries.iter().all(|e| e.encoding == TextEncoding::ShiftJis));
     }
@@ -390,7 +400,10 @@ mod tests {
         let _guard = ENV_LOCK.lock();
         std::env::remove_var("VNFORGE_CATSYSTEM_KEY");
         let err = CatsystemAdapter
-            .unpack(&fixture("catsystem_enc.int"), tempfile::tempdir().unwrap().path())
+            .unpack(
+                &fixture("catsystem_enc.int"),
+                tempfile::tempdir().unwrap().path(),
+            )
             .unwrap_err();
         assert!(matches!(err, VnforgeError::Engine { .. }), "got {err:?}");
     }
@@ -404,7 +417,10 @@ mod tests {
         enc[8..8 + marker.len()].copy_from_slice(marker);
         let err = parse_int(&enc).unwrap_err();
         let msg = format!("{err:?}");
-        assert!(msg.contains("__key__") || matches!(err, VnforgeError::Engine { .. }), "got: {err:?}");
+        assert!(
+            msg.contains("__key__") || matches!(err, VnforgeError::Engine { .. }),
+            "got: {err:?}"
+        );
     }
 
     #[test]

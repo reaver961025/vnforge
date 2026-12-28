@@ -17,10 +17,7 @@ pub type Result<T> = std::result::Result<T, VnforgeError>;
 pub enum VnforgeError {
     /// Structured binary-parse failure: offset + expected + found.
     #[error("{source} (at file offset {offset:#x})")]
-    Parse {
-        source: ParseError,
-        offset: u64,
-    },
+    Parse { source: ParseError, offset: u64 },
 
     /// Engine-adapter specific failure (unpack/repack/text).
     #[error("engine `{engine}`: {message}")]

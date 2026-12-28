@@ -162,4 +162,3 @@ mod tests {
         (0..n).map(|_| gen.next()).collect()
     }
 }
-

@@ -38,7 +38,9 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 const SIGNATURE: &[u8] = b"MajiroArcV";
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -48,7 +50,11 @@ fn crc32(data: &[u8]) -> u32 {
     for (i, slot) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *slot = c;
     }
@@ -132,7 +138,11 @@ fn parse_majiro(data: &[u8]) -> Result<MajiroArchive> {
         let size = if version == 1 {
             // v1: size = next offset - this offset (GARbro), last uses data_end.
             let next = le32(data, tpos + entry_size + 4)? as u64;
-            if next >= offset { next - offset } else { 0 }
+            if next >= offset {
+                next - offset
+            } else {
+                0
+            }
         } else {
             le32(data, tpos + 8)? as u64
         };
@@ -199,7 +209,10 @@ impl EngineAdapter for MajiroAdapter {
         if head.len() >= 16 && &head[..10] == SIGNATURE && &head[0xb..0xf] == b".000" {
             return Some(Detection::certain(
                 "majiro",
-                vec![format!("magic `MajiroArcV{}` at offset 0", head[0xa] as char)],
+                vec![format!(
+                    "magic `MajiroArcV{}` at offset 0",
+                    head[0xa] as char
+                )],
             ));
         }
         None

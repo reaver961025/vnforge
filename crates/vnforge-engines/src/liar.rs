@@ -34,7 +34,9 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 const SIG: u32 = 0x0001_424C;
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -85,7 +87,8 @@ fn read_container(
             && entry_size >= 12
             && data
                 .get(entry_offset as usize..entry_offset as usize + 4)
-                .map(|s| u32::from_le_bytes(s.try_into().unwrap())) == Some(SIG)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                == Some(SIG)
         {
             // Nested container: recurse, merging children under `full`.
             read_container(data, entry_offset, entry_offset + entry_size, &full, out)?;
@@ -93,7 +96,11 @@ fn read_container(
         }
         let end = entry_offset + entry_size;
         if end > max || end > data.len() as u64 {
-            return Err(bad((p + 32) as u64, "entry within container", "out of bounds"));
+            return Err(bad(
+                (p + 32) as u64,
+                "entry within container",
+                "out of bounds",
+            ));
         }
         out.push(XflEntry {
             name: full,
@@ -149,7 +156,9 @@ fn text_entries(data: &[u8], entries: &[XflEntry]) -> Result<Vec<TextEntry>> {
 /// second pass, then raw data).
 fn build_container<S: AsRef<str>>(items: &[(S, Vec<u8>)]) -> Vec<u8> {
     let dir_size = 40 * items.len() as u32;
-    let mut out = Vec::with_capacity(12 + dir_size as usize + items.iter().map(|(_, b)| b.len()).sum::<usize>());
+    let mut out = Vec::with_capacity(
+        12 + dir_size as usize + items.iter().map(|(_, b)| b.len()).sum::<usize>(),
+    );
     out.extend_from_slice(&SIG.to_le_bytes());
     out.extend_from_slice(&dir_size.to_le_bytes());
     out.extend_from_slice(&(items.len() as i32).to_le_bytes());
@@ -259,8 +268,8 @@ impl EngineAdapter for LiarAdapter {
 fn build_nested(items: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
     #[derive(Default)]
     struct Node {
-        files: Vec<(String, Vec<u8>)>,          // file name -> bytes
-        dirs: Vec<(String, Node)>,              // dir name -> subtree
+        files: Vec<(String, Vec<u8>)>, // file name -> bytes
+        dirs: Vec<(String, Node)>,     // dir name -> subtree
     }
     let mut root = Node::default();
     for (name, bytes) in items {

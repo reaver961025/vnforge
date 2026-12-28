@@ -45,7 +45,9 @@ const NAME_SIZE: usize = 0x60;
 const SOUND_MAGIC: &[u8] = b"bw  ";
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -99,7 +101,11 @@ fn parse_buriko(data: &[u8]) -> Result<BurikoArchive> {
         let offset = le32(data, p + NAME_SIZE)?;
         let size = le32(data, p + NAME_SIZE + 4)?;
         if data_base + offset as u64 + size as u64 > data.len() as u64 {
-            return Err(bad((p + NAME_SIZE) as u64, "entry within file", "out of bounds"));
+            return Err(bad(
+                (p + NAME_SIZE) as u64,
+                "entry within file",
+                "out of bounds",
+            ));
         }
         entries.push(BurikoEntry {
             name: name.into_owned(),

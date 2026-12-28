@@ -30,7 +30,9 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 }
 
 fn be32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_be_bytes(s.try_into().unwrap()))
 }
 
@@ -130,10 +132,12 @@ fn parse_ai6(data: &[u8]) -> Result<Ai6Arc> {
         let size = be32(data, p + 0x104)?;
         let unpacked = be32(data, p + 0x108)?;
         let offset = be32(data, p + 0x10C)?;
-        if (offset as u64) < index_size as u64
-            || offset as u64 + size as u64 > data.len() as u64
-        {
-            return Err(bad((p + 0x10C) as u64, "entry within file", "out of bounds"));
+        if (offset as u64) < index_size as u64 || offset as u64 + size as u64 > data.len() as u64 {
+            return Err(bad(
+                (p + 0x10C) as u64,
+                "entry within file",
+                "out of bounds",
+            ));
         }
         entries.push(Ai6Entry {
             name: name.into_owned(),
@@ -142,7 +146,10 @@ fn parse_ai6(data: &[u8]) -> Result<Ai6Arc> {
             unpacked,
         });
     }
-    Ok(Ai6Arc { entries, index_size })
+    Ok(Ai6Arc {
+        entries,
+        index_size,
+    })
 }
 
 fn entry_bytes(data: &[u8], e: &Ai6Entry) -> Result<Vec<u8>> {
@@ -213,7 +220,9 @@ impl EngineAdapter for Ai6WinAdapter {
         let (name, _, _) = encoding_rs::SHIFT_JIS.decode(&plain);
         let n = &name;
         if n.is_empty()
-            || !n.chars().all(|c| c.is_ascii_graphic() || !c.is_ascii_control())
+            || !n
+                .chars()
+                .all(|c| c.is_ascii_graphic() || !c.is_ascii_control())
         {
             return None;
         }

@@ -64,10 +64,14 @@
 //! re-emit. Inside an .exe, patched .lsb entries are re-stored raw
 //! (compression type 1 — valid payload for the engine) and the directory is
 //! rewritten with fresh keystreams; the PE image and unknown fields are
-//! copied verbatim. LM-Pro encrypted entries (types 2/3) are a typed
-//! Unsupported (xoshiro scramble port pending, like the vff flag-2 gap).
+//! copied verbatim. LM-Pro entries (compress types 2/3) decode through
+//! the pylivemaker `scramble.py` chunk-shuffle port (`livemaker_scramble`);
+//! on repack unmodified entries keep their stored bytes verbatim (types
+//! preserved) and only patched `.lsb` entries are re-stored raw.
 
 use std::path::Path;
+
+use crate::livemaker_scramble::unscramble;
 
 use vnforge_core::{
     write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
@@ -79,7 +83,9 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -178,7 +184,11 @@ fn parse_vf(data: &[u8], base: usize, prefix_len: u64) -> Result<VfDirectory> {
     }
     let count = le32(data, base + 6)? as usize;
     if count == 0 || count > 0x10_0000 {
-        return Err(bad((base + 6) as u64, "sane entry count", &(count).to_string()));
+        return Err(bad(
+            (base + 6) as u64,
+            "sane entry count",
+            &(count).to_string(),
+        ));
     }
     let mut pos = base + 10;
     // Filenames: one continuing keystream across the whole list (the
@@ -212,7 +222,9 @@ fn parse_vf(data: &[u8], base: usize, prefix_len: u64) -> Result<VfDirectory> {
     }
     let mut compress_types = Vec::with_capacity(count);
     for _ in 0..count {
-        let t = *data.get(pos).ok_or_else(|| bad(pos as u64, "compress type", "EOF"))?;
+        let t = *data
+            .get(pos)
+            .ok_or_else(|| bad(pos as u64, "compress type", "EOF"))?;
         pos += 1;
         compress_types.push(t);
     }
@@ -266,8 +278,10 @@ fn vf_entry_bytes<'a>(data: &'a [u8], dir: &VfDirectory, e: &VfEntry) -> Result<
         .get(start..end)
         .ok_or_else(|| bad(start as u64, "entry data", "out of bounds"))?
         .to_vec();
-    match (e.compress_type, e.encrypt_flag) {
-        (0, 0) => {
+    // encrypt_flag only changes checksum semantics (pylivemaker never
+    // consults it when reading) — decoding is driven by compress_type.
+    match e.compress_type {
+        0 => {
             use std::io::Read;
             let mut out = Vec::new();
             flate2::read::ZlibDecoder::new(&stored[..])
@@ -277,14 +291,31 @@ fn vf_entry_bytes<'a>(data: &'a [u8], dir: &VfDirectory, e: &VfEntry) -> Result<
                 })?;
             Ok(out)
         }
-        (1, 0) => Ok(stored),
-        (2, _) | (3, _) => Err(VnforgeError::Unsupported {
-            engine: "livemaker-lsb",
-            op: "LiveMaker Pro encrypted entries (xoshiro chunk scramble, pylivemaker scramble.py port pending)",
+        1 => Ok(stored),
+        // LiveMaker Pro: chunk-shuffled (pylivemaker `decrypt`), zlib after
+        // the shuffle for type 3 — the same order as the vff adapter.
+        2 => unscramble(&stored).map_err(|reason| {
+            VnforgeError::engine("livemaker-lsb", format!("LM-Pro entry: {reason}"))
         }),
-        (t, f) => Err(VnforgeError::engine(
+        3 => {
+            use std::io::Read;
+            let plain = unscramble(&stored).map_err(|reason| {
+                VnforgeError::engine("livemaker-lsb", format!("LM-Pro entry: {reason}"))
+            })?;
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(&plain[..])
+                .read_to_end(&mut out)
+                .map_err(|_| {
+                    VnforgeError::engine(
+                        "livemaker-lsb",
+                        "LM-Pro scrambled zlib entry failed to decompress",
+                    )
+                })?;
+            Ok(out)
+        }
+        t => Err(VnforgeError::engine(
             "livemaker-lsb",
-            format!("unsupported entry (compress type {t}, encrypt flag {f})"),
+            format!("unsupported entry (compress type {t})"),
         )),
     }
 }
@@ -294,11 +325,7 @@ fn vf_entry_bytes<'a>(data: &'a [u8], dir: &VfDirectory, e: &VfEntry) -> Result<
 fn find_vf_base(data: &[u8]) -> Result<(usize, u64)> {
     if data.len() >= 2 && &data[..2] == b"MZ" {
         if data.len() < 6 || &data[data.len() - 2..] != b"lv" {
-            return Err(bad(
-                data.len() as u64,
-                "`lv` trailer at EOF",
-                "missing",
-            ));
+            return Err(bad(data.len() as u64, "`lv` trailer at EOF", "missing"));
         }
         let offset = le32(data, data.len() - 6)? as usize;
         if offset == 0 || offset + 10 > data.len() {
@@ -360,8 +387,27 @@ mod cmd {
 fn is_component_command(t: u8) -> bool {
     matches!(
         t,
-        0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x17 | 0x18 | 0x19 | 0x1E | 0x24 | 0x25 | 0x2A
-            | 0x2B | 0x2C | 0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 | 0x36 | 0x38
+        0x08 | 0x09
+            | 0x0A
+            | 0x0B
+            | 0x0C
+            | 0x17
+            | 0x18
+            | 0x19
+            | 0x1E
+            | 0x24
+            | 0x25
+            | 0x2A
+            | 0x2B
+            | 0x2C
+            | 0x30
+            | 0x31
+            | 0x32
+            | 0x33
+            | 0x34
+            | 0x35
+            | 0x36
+            | 0x38
     )
 }
 
@@ -531,7 +577,11 @@ impl<'a> LsbReader<'a> {
     fn skip_lp(&mut self) -> Result<()> {
         let count = self.u32()? as usize;
         if count > 0x10_0000 {
-            return Err(bad(self.pos as u64, "sane LiveParser length", &count.to_string()));
+            return Err(bad(
+                self.pos as u64,
+                "sane LiveParser length",
+                &count.to_string(),
+            ));
         }
         for _ in 0..count {
             self.skip_ope_data()?;
@@ -544,7 +594,11 @@ impl<'a> LsbReader<'a> {
         self.pstr()?; // result var name
         let count = self.u32()? as usize;
         if count > 0x1_0000 {
-            return Err(bad(self.pos as u64, "sane operand count", &count.to_string()));
+            return Err(bad(
+                self.pos as u64,
+                "sane operand count",
+                &count.to_string(),
+            ));
         }
         if _type == 11 {
             self.u8()?; // OpeFuncType
@@ -804,10 +858,18 @@ fn parse_lsb(data: &[u8]) -> Result<Lsb> {
     let command_count = le32(data, 5)? as usize;
     let param_stream_size = le32(data, 9)? as usize;
     if command_count == 0 || command_count > 0x100 {
-        return Err(bad(5, "sane command-type count", &command_count.to_string()));
+        return Err(bad(
+            5,
+            "sane command-type count",
+            &command_count.to_string(),
+        ));
     }
     if param_stream_size == 0 || param_stream_size > 0x100 {
-        return Err(bad(9, "sane param stream size", &param_stream_size.to_string()));
+        return Err(bad(
+            9,
+            "sane param stream size",
+            &param_stream_size.to_string(),
+        ));
     }
     let stream_len = command_count * param_stream_size;
     if 13 + stream_len + 4 > data.len() {
@@ -823,7 +885,11 @@ fn parse_lsb(data: &[u8]) -> Result<Lsb> {
     };
     let count = reader.u32()? as usize;
     if count > 0x10_0000 {
-        return Err(bad(reader.pos as u64, "sane command count", &count.to_string()));
+        return Err(bad(
+            reader.pos as u64,
+            "sane command count",
+            &count.to_string(),
+        ));
     }
     let mut commands = Vec::with_capacity(count);
     for _ in 0..count {
@@ -879,7 +945,11 @@ fn parse_tpword(blob: &[u8]) -> Result<TpWord> {
     let read_prefixed_count = |r: &mut LsbReader| -> Result<usize> {
         let n = r.u32()? as usize;
         if n > 0x10_0000 {
-            return Err(bad(r.pos as u64, "sane TpWord table length", &n.to_string()));
+            return Err(bad(
+                r.pos as u64,
+                "sane TpWord table length",
+                &n.to_string(),
+            ));
         }
         Ok(n)
     };
@@ -893,10 +963,18 @@ fn parse_tpword(blob: &[u8]) -> Result<TpWord> {
             let unk4 = r.u32()?;
             let unk5 = r.u8()?;
             let unk6 = r.u8()?;
-            let unk7 = if version < 100 { r.u8()? as u32 } else { r.u32()? };
+            let unk7 = if version < 100 {
+                r.u8()? as u32
+            } else {
+                r.u32()?
+            };
             let unk8 = r.pstr()?;
             let ruby = r.pstr()?;
-            let (unk10, unk11) = if version >= 100 { (r.u32()?, r.u32()?) } else { (0, 0) };
+            let (unk10, unk11) = if version >= 100 {
+                (r.u32()?, r.u32()?)
+            } else {
+                (0, 0)
+            };
             decorators.push(ParsedDecorate {
                 count,
                 unk2,
@@ -1025,13 +1103,21 @@ fn parse_glyph(r: &mut LsbReader, tpw_version: u32) -> Result<Glyph> {
         0x09 => {
             let src = r.pstr()?;
             let align = r.u8()?;
-            let hoversrc = if tpw_version >= 103 { r.pstr()? } else { String::new() };
+            let hoversrc = if tpw_version >= 103 {
+                r.pstr()?
+            } else {
+                String::new()
+            };
             let margins = if tpw_version >= 105 {
                 [r.i32()?, r.i32()?, r.i32()?, r.i32()?]
             } else {
                 [0; 4]
             };
-            let downsrc = if tpw_version >= 105 { r.pstr()? } else { String::new() };
+            let downsrc = if tpw_version >= 105 {
+                r.pstr()?
+            } else {
+                String::new()
+            };
             Ok(Glyph::Img {
                 condition,
                 src,
@@ -1107,7 +1193,11 @@ fn to_lns(tp: &TpWord) -> String {
             Glyph::Indent { .. } => out.push_str("<INDENT>"),
             Glyph::Undent { .. } => out.push_str("<UNDENT>"),
             Glyph::Event { event, .. } => {
-                let escaped = event.replace('\\', "\\\\").replace('<', "\\<").replace('>', "\\>").replace('"', "\\\"");
+                let escaped = event
+                    .replace('\\', "\\\\")
+                    .replace('<', "\\<")
+                    .replace('>', "\\>")
+                    .replace('"', "\\\"");
                 out.push_str(&format!("<EVENT VALUE=\"{escaped}\">"));
             }
             Glyph::Var { var_name, .. } => {
@@ -1231,7 +1321,10 @@ fn glyph_serialize(g: &Glyph, tpw_version: u32, out: &mut Vec<u8>) {
                 out.push(*noheight);
             }
         }
-        Glyph::Return { condition: c, break_type } => {
+        Glyph::Return {
+            condition: c,
+            break_type,
+        } => {
             out.push(0x03);
             condition(out, *c);
             out.push(*break_type);
@@ -1244,7 +1337,10 @@ fn glyph_serialize(g: &Glyph, tpw_version: u32, out: &mut Vec<u8>) {
             out.push(0x05);
             condition(out, *c);
         }
-        Glyph::Event { condition: c, event } => {
+        Glyph::Event {
+            condition: c,
+            event,
+        } => {
             out.push(0x06);
             condition(out, *c);
             put_pstr(out, event);
@@ -1483,9 +1579,7 @@ impl EngineAdapter for LsbAdapter {
                     let mut trailer = [0u8; 2];
                     if f.read_exact(&mut trailer).is_ok() && &trailer == b"lv" {
                         let mut buf6 = [0u8; 6];
-                        if f.seek(SeekFrom::End(-6)).is_ok()
-                            && f.read_exact(&mut buf6).is_ok()
-                        {
+                        if f.seek(SeekFrom::End(-6)).is_ok() && f.read_exact(&mut buf6).is_ok() {
                             let offset =
                                 u32::from_le_bytes([buf6[0], buf6[1], buf6[2], buf6[3]]) as u64;
                             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1602,7 +1696,8 @@ impl EngineAdapter for LsbAdapter {
                 continue;
             }
             let bytes = vf_entry_bytes(&data, &dir, e)?;
-            let stem = e.name
+            let stem = e
+                .name
                 .rsplit('\\')
                 .next()
                 .and_then(|s| s.rsplit_once('.').map(|(stem, _)| stem))
@@ -1634,38 +1729,42 @@ impl EngineAdapter for LsbAdapter {
         }
         let (base, prefix_len) = find_vf_base(&data)?;
         let dir = parse_vf(&data, base, prefix_len)?;
-        // Patch .lsb entries that own translated blocks; they are re-stored
-        // raw (compression type 1), everything else copied verbatim.
+        // Patch `.lsb` entries that own translated blocks: decode, patch,
+        // re-store raw (compression type 1 — a payload kind the engine
+        // always accepts). Every other entry keeps its ORIGINAL stored
+        // bytes with its original compress type verbatim (this is also what
+        // keeps type-0 entries valid: re-storing the decoded payload with
+        // type 0 would mislabel plain bytes as zlib).
         let mut new_payloads: Vec<Vec<u8>> = Vec::with_capacity(dir.entries.len());
         let mut new_types: Vec<u8> = Vec::with_capacity(dir.entries.len());
         let mut any_patched = false;
         for e in &dir.entries {
-            let raw = vf_entry_bytes(&data, &dir, e)?;
+            let stored_start = dir.directory_offset as usize + e.offset as usize;
+            let stored_end = stored_start + e.size as usize;
+            let stored = data
+                .get(stored_start..stored_end)
+                .ok_or_else(|| bad(stored_start as u64, "entry data", "out of bounds"))?
+                .to_vec();
             if e.name.to_lowercase().ends_with(".lsb") {
+                let raw = vf_entry_bytes(&data, &dir, e)?;
                 if let Ok(lsb) = parse_lsb(&raw) {
-                    let stem = e.name
+                    let stem = e
+                        .name
                         .rsplit('\\')
                         .next()
                         .and_then(|s| s.rsplit_once('.').map(|(stem, _)| stem))
                         .unwrap_or("script")
                         .to_string();
                     let patched = repack_lsb(&raw, &lsb, translations, Path::new(&stem))?;
-                    if patched.len() != raw.len() || patched != raw {
+                    if patched != raw {
                         any_patched = true;
+                        new_payloads.push(patched);
+                        new_types.push(1); // raw payload: valid for the engine
+                        continue;
                     }
-                    new_payloads.push(patched);
-                    new_types.push(1); // raw payload: valid for the engine
-                    continue;
                 }
             }
-            // Encrypted entries cannot be re-stored without the LM-Pro cipher.
-            if matches!(e.compress_type, 2 | 3) {
-                return Err(VnforgeError::Unsupported {
-                    engine: "livemaker-lsb",
-                    op: "repack of LiveMaker Pro encrypted entries",
-                });
-            }
-            new_payloads.push(raw);
+            new_payloads.push(stored);
             new_types.push(e.compress_type);
         }
         if !any_patched {
@@ -1718,7 +1817,9 @@ fn repack_lsb(
                 out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
                 out.extend_from_slice(&blob);
                 let orig_len = u32::from_le_bytes(
-                    original[command.start + 11..command.start + 15].try_into().unwrap(),
+                    original[command.start + 11..command.start + 15]
+                        .try_into()
+                        .unwrap(),
                 ) as usize;
                 let after_blob = command.start + 11 + 4 + orig_len;
                 if after_blob <= command.end {
@@ -1826,7 +1927,11 @@ mod tests {
         let rep = LsbAdapter
             .unpack(&fixture("livemaker_game.exe"), dir.path())
             .unwrap();
-        assert!(rep.files >= 3, "expected lsb + txt + lns, got {}", rep.entry_names.join(","));
+        assert!(
+            rep.files >= 3,
+            "expected lsb + txt + lns, got {}",
+            rep.entry_names.join(",")
+        );
         let lsb = std::fs::read(dir.path().join("ゲームメイン.lsb")).unwrap();
         assert!(!lsb.is_empty());
     }
@@ -1869,7 +1974,9 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.lsb");
-        LsbAdapter.repack(&fixture("gamemain.lsb"), &map, &out).unwrap();
+        LsbAdapter
+            .repack(&fixture("gamemain.lsb"), &map, &out)
+            .unwrap();
         let entries2 = LsbAdapter.extract_text(&out).unwrap();
         assert_eq!(entries.len(), entries2.len());
         for (a, b) in entries.iter().zip(entries2.iter()) {
@@ -1897,6 +2004,56 @@ mod tests {
         for (a, b) in entries.iter().zip(entries2.iter()) {
             assert_eq!(b.source, format!("ES-{}", a.source), "id {}", a.id);
         }
+    }
+
+    #[test]
+    fn lm_pro_entry_decodes_and_survives_repack_verbatim() {
+        // The fixture's third entry is a LiveMaker Pro compress-type-2
+        // (chunk-shuffled) .lsb: it must decode through the scramble port
+        // (same scenario text as the plain entry) and keep its stored
+        // bytes verbatim through a translated repack of the OTHER entry.
+        let entries = LsbAdapter
+            .extract_text(&fixture("livemaker_game.exe"))
+            .unwrap();
+        let pro_ids: Vec<&vnforge_core::TextEntry> = entries
+            .iter()
+            .filter(|e| e.id.starts_with("プロ"))
+            .collect();
+        assert!(!pro_ids.is_empty(), "LM-Pro entry produced no text");
+        let mut map = TranslationMap::new();
+        // translate ONLY the plain entry's ids (stem ゲームメイン)
+        for entry in &entries {
+            if entry.id.starts_with("ゲームメイン") {
+                map.insert(entry.id.clone(), format!("ES-{}", entry.source));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.exe");
+        LsbAdapter
+            .repack(&fixture("livemaker_game.exe"), &map, &out)
+            .unwrap();
+        let rebuilt = std::fs::read(&out).unwrap();
+        let original = std::fs::read(fixture("livemaker_game.exe")).unwrap();
+        // The LM-Pro entry's stored bytes appear unchanged inside the rebuild.
+        let (base, _) = find_vf_base(&original).unwrap();
+        let dir_orig = parse_vf(&original, base, 0x40).unwrap();
+        let pro = dir_orig
+            .entries
+            .iter()
+            .find(|e| e.name.contains("プロ"))
+            .unwrap();
+        assert_eq!(pro.compress_type, 2);
+        assert_eq!(pro.encrypt_flag, 1);
+        let stored_start = base + pro.offset as usize;
+        let stored_end = stored_start + pro.size as usize;
+        let stored = &original[stored_start..stored_end];
+        assert!(
+            rebuilt.windows(stored.len()).any(|w| w == stored),
+            "LM-Pro stored bytes not preserved verbatim in the repack"
+        );
+        // and the rebuilt archive still extracts the LM-Pro text
+        let entries2 = LsbAdapter.extract_text(&out).unwrap();
+        assert!(entries2.iter().any(|e| e.id.starts_with("プロ")));
     }
 
     #[test]

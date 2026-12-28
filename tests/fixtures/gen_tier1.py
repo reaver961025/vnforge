@@ -268,13 +268,77 @@ class TpRandom:
     def reset(self):
         self.current = 0
 
+# LMScramble PRNG (pylivemaker livemaker/scramble.py LMScramble == GARbro
+# TpScramble) — used to produce flag-2/3 chunk-shuffled vff payloads.
+class LmScramble:
+    FACTORS = (0x7DD4FFC7, 0x5D4, 0x6F0, 0x13FB)
+    def __init__(self, seed=0):
+        if seed == 0:
+            seed = 0xFFFFFFFF
+        self.state = []
+        for _ in range(5):
+            seed ^= (seed << 13) & 0xFFFFFFFF
+            seed ^= seed >> 17
+            seed ^= (seed << 5) & 0xFFFFFFFF
+            self.state.append(seed)
+        for _ in range(19):
+            self.rand()
+    def rand(self):
+        x = (self.FACTORS[0] * self.state[3] + self.FACTORS[1] * self.state[2]
+             + self.FACTORS[2] * self.state[1] + self.FACTORS[3] * self.state[0]
+             + self.state[4]) & 0xFFFFFFFFFFFFFFFF
+        self.state[4] = x >> 32
+        self.state[3] = self.state[2]
+        self.state[2] = self.state[1]
+        self.state[1] = self.state[0]
+        self.state[0] = x & 0xFFFFFFFF
+        return self.state[0]
+    def random(self):
+        return self.rand() / 0x100000000
+    def randint(self, low, high):
+        return low + int(self.random() * (high - low + 1))
+    @classmethod
+    def randseq(cls, count, seed):
+        s = cls(seed)
+        values = list(range(count))
+        seq = [0] * count
+        i = 0
+        while values:
+            n = 0 if len(values) == 1 else s.randint(0, len(values) - 2)
+            seq[values.pop(n)] = i
+            i += 1
+        return seq
+
+def lm_scramble(data, chunk_size, stored_seed):
+    """Inverse of pylivemaker scramble.decrypt: stored chunk seq[p] := plain p."""
+    out = struct.pack("<iI", chunk_size, stored_seed)
+    if not data:
+        return out
+    n = (len(data) + chunk_size - 1) // chunk_size
+    seq = LmScramble.randseq(n, stored_seed ^ 0xF8EA)
+    chunks = [b""] * n
+    for p in range(n):
+        chunks[seq[p]] = data[p * chunk_size:(p + 1) * chunk_size]
+    return out + b"".join(chunks)
+
 def build_vff():
-    files = [("bg01.png", b"\x89PNG-fake-vff"),
-             ("ev01.txt", "「ライブメーカー」テスト。".encode("shift-jis"))]
+    import zlib
+    raw_ev01 = "「ライブメーカー」テスト。".encode("shift-jis")
+    raw_scr = "スクランブルされたテキスト。\n".encode("shift-jis")
+    raw_bin = bytes((i * 7 + 3) & 0xFF for i in range(300))
+    # (name, flag, stored blob, plain bytes)
+    files = [("bg01.png", 0x01, b"\x89PNG-fake-vff", None),
+             ("ev01.txt", 0x01, raw_ev01, raw_ev01),
+             # flag 2 = chunk-shuffled (LMScramble), plaintext is .txt
+             ("scram.txt", 0x02,
+              lm_scramble(raw_scr, 7, 0x1C0FFEE), raw_scr),
+             # flag 3 = shuffled + zlib
+             ("mixed.bin", 0x03,
+              lm_scramble(zlib.compress(raw_bin), 16, 0x2A), raw_bin)]
     count = len(files)
     rnd = TpRandom(0x75D6EE39)
     names_part = bytearray()
-    for name, _ in files:
+    for name, _, _, _ in files:
         nb = sjis(name)
         enc = bytes(b ^ (rnd.next() & 0xFF) for b in nb)
         names_part += le32(len(nb)) + enc
@@ -282,7 +346,7 @@ def build_vff():
     header_len = 0xA + len(names_part) + 8 * (count + 1) + count
     offsets = []
     pos = 0
-    for _, blob in files:
+    for _, _, blob, _ in files:
         offsets.append(header_len + pos)
         pos += len(blob)
     offsets.append(header_len + pos)  # terminator
@@ -291,11 +355,11 @@ def build_vff():
     for o in offsets:
         v = o ^ (rnd.next() & 0xFFFFFFFF)
         off_part += struct.pack("<q", v)  # stored as i64 low word
-    flags = bytes([0x01] * count)         # 1 = raw payload
+    flags = bytes(flag for _, flag, _, _ in files)
     out = le32(0x666676) + b"\x00\x00" + struct.pack("<i", count)
     out += names_part + off_part + flags
     assert len(out) == header_len, (len(out), header_len)
-    for _, blob in files:
+    for _, _, blob, _ in files:
         out += blob
     with open(os.path.join(OUT, "livemaker.dat"), "wb") as f:
         f.write(out)

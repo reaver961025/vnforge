@@ -72,16 +72,18 @@ struct PickleReader<'a> {
 
 impl<'a> PickleReader<'a> {
     fn u8(&mut self) -> Result<u8> {
-        let v = *self.b.get(self.pos).ok_or_else(|| {
-            VnforgeError::parse(self.pos as u64, "opcode", "EOF")
-        })?;
+        let v = *self
+            .b
+            .get(self.pos)
+            .ok_or_else(|| VnforgeError::parse(self.pos as u64, "opcode", "EOF"))?;
         self.pos += 1;
         Ok(v)
     }
     fn u32(&mut self) -> Result<u32> {
-        let s = self.b.get(self.pos..self.pos + 4).ok_or_else(|| {
-            VnforgeError::parse(self.pos as u64, "u32", "EOF")
-        })?;
+        let s = self
+            .b
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| VnforgeError::parse(self.pos as u64, "u32", "EOF"))?;
         self.pos += 4;
         Ok(u32::from_le_bytes(s.try_into().unwrap()))
     }
@@ -124,17 +126,17 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
             NONE => stack.push(PVal::None),
             SHORT_BINUNICODE => {
                 let n = r.u8len()?;
-                let s = r.b.get(r.pos..r.pos + n).ok_or_else(|| {
-                    VnforgeError::parse(r.pos as u64, "string bytes", "EOF")
-                })?;
+                let s =
+                    r.b.get(r.pos..r.pos + n)
+                        .ok_or_else(|| VnforgeError::parse(r.pos as u64, "string bytes", "EOF"))?;
                 r.pos += n;
                 stack.push(PVal::Str(String::from_utf8_lossy(s).into_owned()));
             }
             BINUNICODE => {
                 let n = r.u32()? as usize;
-                let s = r.b.get(r.pos..r.pos + n).ok_or_else(|| {
-                    VnforgeError::parse(r.pos as u64, "string bytes", "EOF")
-                })?;
+                let s =
+                    r.b.get(r.pos..r.pos + n)
+                        .ok_or_else(|| VnforgeError::parse(r.pos as u64, "string bytes", "EOF"))?;
                 r.pos += n;
                 stack.push(PVal::Str(String::from_utf8_lossy(s).into_owned()));
             }
@@ -143,9 +145,9 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                 // older Ren'Py picklers and by GarEx's writer for index
                 // keys; decode like the UNICODE variants.
                 let n = r.u8len()?;
-                let s = r.b.get(r.pos..r.pos + n).ok_or_else(|| {
-                    VnforgeError::parse(r.pos as u64, "string bytes", "EOF")
-                })?;
+                let s =
+                    r.b.get(r.pos..r.pos + n)
+                        .ok_or_else(|| VnforgeError::parse(r.pos as u64, "string bytes", "EOF"))?;
                 r.pos += n;
                 stack.push(PVal::Str(String::from_utf8_lossy(s).into_owned()));
             }
@@ -285,23 +287,23 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                 let mut line = Vec::new();
                 loop {
                     let b = r.u8()?;
-                    if b == b'\n' { break; }
+                    if b == b'\n' {
+                        break;
+                    }
                     line.push(b);
                 }
                 let _module = String::from_utf8_lossy(&line).into_owned();
                 let mut line2 = Vec::new();
                 loop {
                     let b = r.u8()?;
-                    if b == b'\n' { break; }
+                    if b == b'\n' {
+                        break;
+                    }
                     line2.push(b);
                 }
                 let name = String::from_utf8_lossy(&line2).into_owned();
                 if name != "bytes" {
-                    return Err(VnforgeError::parse(
-                        r.pos as u64,
-                        "GLOBAL bytes",
-                        &name,
-                    ));
+                    return Err(VnforgeError::parse(r.pos as u64, "GLOBAL bytes", &name));
                 }
                 stack.push(PVal::Str("bytes".into()));
             }
@@ -311,9 +313,9 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
                 match op {
                     0x4a => {
                         // 'J' BININT: 4-byte little-endian i32.
-                        let s = r.b.get(r.pos..r.pos + 4).ok_or_else(|| {
-                            VnforgeError::parse(r.pos as u64, "i32", "EOF")
-                        })?;
+                        let s =
+                            r.b.get(r.pos..r.pos + 4)
+                                .ok_or_else(|| VnforgeError::parse(r.pos as u64, "i32", "EOF"))?;
                         r.pos += 4;
                         stack.push(PVal::Int(i32::from_le_bytes(s.try_into().unwrap()) as i64));
                     }
@@ -351,11 +353,17 @@ fn decode_pickle(data: &[u8]) -> Result<PVal> {
             }
         }
     }
-    stack.pop().ok_or_else(|| VnforgeError::parse(0, "value", "empty pickle"))
+    stack
+        .pop()
+        .ok_or_else(|| VnforgeError::parse(0, "value", "empty pickle"))
 }
 
 fn mask(bits: usize) -> u64 {
-    if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
 }
 
 #[allow(dead_code)] // pickle writer op kept for completeness
@@ -474,7 +482,11 @@ fn parse_rpa(data: Vec<u8>) -> Result<(u64, u64, RpaIndex)> {
     let header = String::from_utf8_lossy(&data[..head_len]).into_owned();
     let parts: Vec<&str> = header.split(' ').collect();
     if parts.len() < 3 || parts[0] != RPA_MAGIC {
-        return Err(VnforgeError::parse(0, "RPA-3.0 header", &header.chars().take(16).collect::<String>()));
+        return Err(VnforgeError::parse(
+            0,
+            "RPA-3.0 header",
+            &header.chars().take(16).collect::<String>(),
+        ));
     }
     let offset = u64::from_str_radix(parts[1], 16)
         .map_err(|_| VnforgeError::parse(8, "16-digit hex offset", parts[1]))?;
@@ -542,9 +554,16 @@ impl EngineAdapter for RenpyAdapter {
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
         if head.as_slice() == b"RPA-3.0 " {
-            Some(Detection::certain("renpy", vec!["magic `RPA-3.0` at offset 0".into()]))
+            Some(Detection::certain(
+                "renpy",
+                vec!["magic `RPA-3.0` at offset 0".into()],
+            ))
         } else if path.extension().and_then(|e| e.to_str()) == Some("rpa") {
-            Some(Detection::heuristic("renpy", 0.3, vec!["`.rpa` extension".into()]))
+            Some(Detection::heuristic(
+                "renpy",
+                0.3,
+                vec!["`.rpa` extension".into()],
+            ))
         } else {
             None
         }
@@ -567,9 +586,9 @@ impl EngineAdapter for RenpyAdapter {
                     // prefix stored inside the pickle.
                     let seg_len = e.dlen.saturating_sub(e.prefix.len() as u64) as usize;
                     let start = e.offset as usize;
-                    let end = start.checked_add(seg_len).ok_or_else(|| {
-                        VnforgeError::engine("renpy", "entry length overflow")
-                    })?;
+                    let end = start
+                        .checked_add(seg_len)
+                        .ok_or_else(|| VnforgeError::engine("renpy", "entry length overflow"))?;
                     let stored = data.get(start..end).ok_or_else(|| {
                         VnforgeError::parse(e.offset, "entry within file", "out of bounds")
                     })?;
@@ -639,7 +658,10 @@ impl EngineAdapter for RenpyAdapter {
         let mut new_index: RpaIndex = BTreeMap::new();
         for (name, entries) in &index {
             let translatable = name.ends_with(".rpy");
-            let touched = translatable && translations.keys().any(|k| k.starts_with(&format!("{name}:")));
+            let touched = translatable
+                && translations
+                    .keys()
+                    .any(|k| k.starts_with(&format!("{name}:")));
             let mut bytes = Vec::new();
             for e in entries.iter() {
                 bytes.extend_from_slice(&e.prefix);
@@ -669,7 +691,11 @@ impl EngineAdapter for RenpyAdapter {
             body.extend_from_slice(&bytes);
             new_index.insert(
                 name.clone(),
-                vec![IndexEntry { offset, dlen: bytes.len() as u64, prefix: Vec::new() }],
+                vec![IndexEntry {
+                    offset,
+                    dlen: bytes.len() as u64,
+                    prefix: Vec::new(),
+                }],
             );
         }
         let index_offset = 34u64 + body.len() as u64;
@@ -689,18 +715,24 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name)
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
     }
 
     #[test]
     fn unpack_and_extract_text() {
         let dir = tempfile::tempdir().unwrap();
-        let rep = RenpyAdapter.unpack(&fixture("renpy.rpa"), dir.path()).unwrap();
+        let rep = RenpyAdapter
+            .unpack(&fixture("renpy.rpa"), dir.path())
+            .unwrap();
         assert_eq!(rep.files, 2);
         let script = std::fs::read_to_string(dir.path().join("script.rpy")).unwrap();
         assert!(script.contains("おはよう、世界。"));
         let entries = RenpyAdapter.extract_text(&fixture("renpy.rpa")).unwrap();
-        assert!(entries.iter().any(|e| e.source.contains("おはよう、世界。")));
+        assert!(entries
+            .iter()
+            .any(|e| e.source.contains("おはよう、世界。")));
         assert!(entries.iter().all(|e| e.encoding == TextEncoding::Utf8));
     }
 
@@ -722,10 +754,15 @@ mod tests {
         // Also the pickle codec round-trip: our encoder's output must be
         // parseable by our decoder AND keep Ren'Py semantics.
         let mut map = TranslationMap::new();
-        map.insert("script.rpy:5".into(), "    e \"Good morning, world.\"".into());
+        map.insert(
+            "script.rpy:5".into(),
+            "    e \"Good morning, world.\"".into(),
+        );
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.rpa");
-        RenpyAdapter.repack(&fixture("renpy.rpa"), &map, &out).unwrap();
+        RenpyAdapter
+            .repack(&fixture("renpy.rpa"), &map, &out)
+            .unwrap();
         let rep = RenpyAdapter.unpack(&out, &dir.path().join("u2")).unwrap();
         assert_eq!(rep.files, 2);
         let script = std::fs::read_to_string(dir.path().join("u2/script.rpy")).unwrap();
@@ -738,7 +775,11 @@ mod tests {
         let mut idx: RpaIndex = BTreeMap::new();
         idx.insert(
             "script.rpy".into(),
-            vec![IndexEntry { offset: 51, dlen: 100, prefix: Vec::new() }],
+            vec![IndexEntry {
+                offset: 51,
+                dlen: 100,
+                prefix: Vec::new(),
+            }],
         );
         let bytes = encode_pickle_index(&idx);
         println!("ENC={:02x?}", bytes);

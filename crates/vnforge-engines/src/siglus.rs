@@ -94,7 +94,9 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 }
 
 fn i32_at(b: &[u8], off: usize) -> Result<i32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "i32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "i32", "EOF"))?;
     Ok(i32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -478,7 +480,10 @@ fn read_chunk_refs(data: &[u8], header: &PackHeader) -> Result<Vec<ChunkRef>> {
                 &format!("end {end}, file {}", data.len()),
             ));
         }
-        refs.push(ChunkRef { offset: start, size });
+        refs.push(ChunkRef {
+            offset: start,
+            size,
+        });
     }
     Ok(refs)
 }
@@ -619,7 +624,11 @@ fn parse_scene(chunk: &[u8]) -> Result<Scene> {
     let str_list_ofs = pos(5);
     let str_cnt = pos(6);
     if scn_ofs + scn_size > chunk.len() {
-        return Err(bad(scn_ofs as u64, "scn stream within chunk", "out of bounds"));
+        return Err(bad(
+            scn_ofs as u64,
+            "scn stream within chunk",
+            "out of bounds",
+        ));
     }
     if str_index_ofs + str_index_cnt * 8 > chunk.len() || str_list_ofs > chunk.len() {
         return Err(bad(
@@ -728,8 +737,13 @@ fn scan_instruction(scn: &[u8], pc: usize) -> Option<(usize, ScanKind)> {
             read_i32(scn, &mut pos)?;
             ScanKind::Other
         }
-        cd::PROPERTY | cd::COPY_ELM | cd::ELM_POINT | cd::ARG | cd::EOF
-        | cd::SEL_BLOCK_START | cd::SEL_BLOCK_END => ScanKind::Other,
+        cd::PROPERTY
+        | cd::COPY_ELM
+        | cd::ELM_POINT
+        | cd::ARG
+        | cd::EOF
+        | cd::SEL_BLOCK_START
+        | cd::SEL_BLOCK_END => ScanKind::Other,
         cd::NAME => ScanKind::Name,
         cd::DEC_PROP => {
             read_i32(scn, &mut pos)?;
@@ -880,7 +894,11 @@ fn copy_pool(scene: &Scene, ofs_idx: usize) -> Vec<u8> {
 /// string pool, scn code, labels, z-labels, cmd labels, scn props,
 /// prop-name index+pool, scn cmds, cmd-name index+pool, call-name
 /// index+pool, namae, read flags.
-fn rebuild_scene(scene: &Scene, translations: &TranslationMap, entry_name: &str) -> Result<Vec<u8>> {
+fn rebuild_scene(
+    scene: &Scene,
+    translations: &TranslationMap,
+    entry_name: &str,
+) -> Result<Vec<u8>> {
     // Translation ids are the bytecode offsets extract_text emits
     // (`{entry}:{pc:#x}`); map each referenced string id to its pc.
     let mut pc_by_str: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
@@ -893,16 +911,18 @@ fn rebuild_scene(scene: &Scene, translations: &TranslationMap, entry_name: &str)
     let key = |id: usize| (28807u32.wrapping_mul(id as u32)) as u16;
     for id in 0..scene.str_cnt {
         let current = scene.get_string(id).unwrap_or_default();
-        let translation_key = pc_by_str
-            .get(&id)
-            .map(|pc| format!("{entry_name}:{pc:#x}"));
+        let translation_key = pc_by_str.get(&id).map(|pc| format!("{entry_name}:{pc:#x}"));
         let text = translation_key
             .and_then(|k| translations.get(&k).cloned())
             .unwrap_or(current);
         let units: Vec<u16> = text.encode_utf16().collect();
         index.push(((pool.len() / 2) as u32, units.len() as u32));
         for unit in units {
-            let stored = if strings_xored() { unit ^ key(id) } else { unit };
+            let stored = if strings_xored() {
+                unit ^ key(id)
+            } else {
+                unit
+            };
             pool.extend_from_slice(&stored.to_le_bytes());
         }
     }
@@ -994,9 +1014,10 @@ fn parse_input(data: &[u8]) -> Result<(PackHeader, Vec<Vec<u8>>)> {
             continue;
         }
         let chunk = &data[r.offset..r.offset + r.size];
-        scenes.push(decode_chunk(&header, chunk).map_err(|e| {
-            VnforgeError::engine("siglus", format!("scene {i}: {e}"))
-        })?);
+        scenes.push(
+            decode_chunk(&header, chunk)
+                .map_err(|e| VnforgeError::engine("siglus", format!("scene {i}: {e}")))?,
+        );
     }
     Ok((header, scenes))
 }
@@ -1239,7 +1260,9 @@ mod tests {
 
     #[test]
     fn compressed_pack_decodes_with_easy_angou() {
-        let entries = SiglusAdapter.extract_text(&fixture("scene_compressed.pck")).unwrap();
+        let entries = SiglusAdapter
+            .extract_text(&fixture("scene_compressed.pck"))
+            .unwrap();
         assert!(!entries.is_empty());
     }
 
@@ -1268,7 +1291,9 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.pck");
-        SiglusAdapter.repack(&fixture("scene.pck"), &map, &out).unwrap();
+        SiglusAdapter
+            .repack(&fixture("scene.pck"), &map, &out)
+            .unwrap();
         let entries2 = SiglusAdapter.extract_text(&out).unwrap();
         assert_eq!(entries.len(), entries2.len());
         for (a, b) in entries.iter().zip(entries2.iter()) {
@@ -1288,7 +1313,9 @@ mod tests {
 
     #[test]
     fn translated_compressed_repack_is_loadable() {
-        let entries = SiglusAdapter.extract_text(&fixture("scene_compressed.pck")).unwrap();
+        let entries = SiglusAdapter
+            .extract_text(&fixture("scene_compressed.pck"))
+            .unwrap();
         let mut map = TranslationMap::new();
         for entry in &entries {
             map.insert(entry.id.clone(), format!("ES·{}", entry.source));

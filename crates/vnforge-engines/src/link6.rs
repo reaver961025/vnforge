@@ -34,12 +34,16 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 const MAGIC: &[u8] = b"LINK6\x86\x31";
 
 fn le16(b: &[u8], off: usize) -> Result<u16> {
-    let s = b.get(off..off + 2).ok_or_else(|| bad(off as u64, "u16", "EOF"))?;
+    let s = b
+        .get(off..off + 2)
+        .ok_or_else(|| bad(off as u64, "u16", "EOF"))?;
     Ok(u16::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 

@@ -11,7 +11,11 @@ use vnforge_core::{entries_to_json, translations_from_json, Registry};
 use vnforge_engines::default_registry;
 
 #[derive(Parser)]
-#[command(name = "vnforge", version, about = "Universal visual-novel archive unpack / text-extract / repack tool")]
+#[command(
+    name = "vnforge",
+    version,
+    about = "Universal visual-novel archive unpack / text-extract / repack tool"
+)]
 struct Cli {
     /// Force an engine adapter instead of auto-detection.
     #[arg(long, global = true)]
@@ -128,17 +132,24 @@ fn run(reg: &Registry, cli: &Cli) -> vnforge_core::Result<String> {
             let entries = adapter.extract_text(input)?;
             let json = entries_to_json(&entries);
             let out = out_path(input, "text.json", output.as_ref());
-            std::fs::write(&out, json)
-                .map_err(|e| vnforge_core::VnforgeError::io(&out, e))?;
-            Ok(format!("extracted {} text entries → {}", entries.len(), out.display()))
+            std::fs::write(&out, json).map_err(|e| vnforge_core::VnforgeError::io(&out, e))?;
+            Ok(format!(
+                "extracted {} text entries → {}",
+                entries.len(),
+                out.display()
+            ))
         }
-        Cmd::Repack { input, translations, output } => {
+        Cmd::Repack {
+            input,
+            translations,
+            output,
+        } => {
             let adapter = reg.resolve(input, cli.engine.as_deref())?;
             let map = translations_from_json(
                 &std::fs::read_to_string(translations)
                     .map_err(|e| vnforge_core::VnforgeError::io(translations, e))?,
             )?;
-            let out = out_path(input, "repacked" , output.as_ref());
+            let out = out_path(input, "repacked", output.as_ref());
             adapter.repack(input, &map, &out)?;
             Ok(format!("repacked → {}", out.display()))
         }
@@ -160,7 +171,9 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name)
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
     }
 
     #[test]

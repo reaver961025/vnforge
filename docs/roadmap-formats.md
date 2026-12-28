@@ -70,9 +70,16 @@ and LiveMaker `.exe` embedding + binary LSB (pylivemaker). Notes:
   stay out. GARbro's Key `ArcPAK` handler is a Key-family container,
   not a Siglus one.
 - **LiveMaker:** the vff `.dat` container was already covered; this
-  pass adds the exe-embedded VF directory and binary LSB scripts. LM-Pro
-  encrypted entries remain a typed Unsupported (pylivemaker
-  `scramble.py` port pending), like the vff chunk-shuffle flag.
+  pass adds the exe-embedded VF directory and binary LSB scripts. The
+  former typed-Unsupporteds — LM-Pro encrypted entries (compress types
+  2/3) and the vff chunk-shuffle flag — are now closed via the
+  `livemaker_scramble` port of pylivemaker `scramble.py` / GARbro
+  `TpScramble` (differentially verified against the pylivemaker PRNG,
+  `tests/fixtures/scramble_vectors.json`); unmodified entries keep their
+  stored bytes verbatim on repack.
+- **YU-RIS:** repack (record rebuild with verbatim unk fields +
+  absolute offsets) and plain-text extraction landed; the `.ybn` string
+  pool remains a documented limitation (no public reference).
 
 Also closed this pass: the **AdvHD `.ws2` gap** — the payload is a
 per-file ROR2 rotation (GARbro `ArcPulltop.DecodeScript`), now decoded

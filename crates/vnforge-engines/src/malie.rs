@@ -35,12 +35,16 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 const MAGIC: u32 = 0x0042_494C; // 'LIB\0' LE
 
 fn le16(b: &[u8], off: usize) -> Result<u16> {
-    let s = b.get(off..off + 2).ok_or_else(|| bad(off as u64, "i16", "EOF"))?;
+    let s = b
+        .get(off..off + 2)
+        .ok_or_else(|| bad(off as u64, "i16", "EOF"))?;
     Ok(u16::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -53,12 +57,7 @@ struct LibEntry {
     size: u32,
 }
 
-fn read_container(
-    data: &[u8],
-    base: u64,
-    root: &str,
-    out: &mut Vec<LibEntry>,
-) -> Result<()> {
+fn read_container(data: &[u8], base: u64, root: &str, out: &mut Vec<LibEntry>) -> Result<()> {
     let size = (data.len() as u64 - base) as u32;
     let sig = le32(data, base as usize)?;
     if sig != MAGIC {
@@ -90,15 +89,21 @@ fn read_container(
         };
         // GARbro: entries with no extension whose payload parses as a
         // LIB container recurse; else they are plain files.
-        let has_ext = name.split('.').count() > 1 && name.ends_with(|c: char| c.is_ascii_alphanumeric());
-        let looks_lib = data.get(entry_off as usize..entry_off as usize + 4) == Some(&MAGIC.to_le_bytes());
+        let has_ext =
+            name.split('.').count() > 1 && name.ends_with(|c: char| c.is_ascii_alphanumeric());
+        let looks_lib =
+            data.get(entry_off as usize..entry_off as usize + 4) == Some(&MAGIC.to_le_bytes());
         if !has_ext && looks_lib && entry_size > 0x10 {
             read_container(data, entry_off, &full, out)?;
             continue;
         }
         let end = entry_off + entry_size as u64;
         if entry_off < data_offset || end > data.len() as u64 {
-            return Err(bad((p + 0x28) as u64, "entry within container", "out of bounds"));
+            return Err(bad(
+                (p + 0x28) as u64,
+                "entry within container",
+                "out of bounds",
+            ));
         }
         out.push(LibEntry {
             name: full,
@@ -260,7 +265,10 @@ mod tests {
         let png = std::fs::read(dir.path().join("bg01.png")).unwrap();
         assert_eq!(png, b"\x89PNG-fake-lib");
         let txt = std::fs::read(dir.path().join("ev01.txt")).unwrap();
-        assert_eq!(txt, TextEncoding::ShiftJis.encode("「マリーの遠足」こんにちは。"));
+        assert_eq!(
+            txt,
+            TextEncoding::ShiftJis.encode("「マリーの遠足」こんにちは。")
+        );
     }
 
     #[test]

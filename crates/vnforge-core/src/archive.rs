@@ -42,9 +42,9 @@ impl Archive {
     /// Bytes stored for `entry` (compressed/encrypted form, as on disk).
     pub fn stored_bytes(&self, entry: &FileEntry) -> Result<&[u8]> {
         let start = entry.offset as usize;
-        let end = start.checked_add(entry.stored_size as usize).ok_or_else(|| {
-            crate::VnforgeError::engine(self.engine, "entry size overflow")
-        })?;
+        let end = start
+            .checked_add(entry.stored_size as usize)
+            .ok_or_else(|| crate::VnforgeError::engine(self.engine, "entry size overflow"))?;
         self.data
             .get(start..end)
             .ok_or_else(|| {
@@ -87,8 +87,7 @@ pub fn write_entry(output_dir: &Path, entry_name: &str, contents: &[u8]) -> Resu
     let rel = safe_entry_path(entry_name)?;
     let dest = output_dir.join(&rel);
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| crate::VnforgeError::io(&dest, e))?;
+        std::fs::create_dir_all(parent).map_err(|e| crate::VnforgeError::io(&dest, e))?;
     }
     std::fs::write(&dest, contents).map_err(|e| crate::VnforgeError::io(&dest, e))?;
     Ok(dest)

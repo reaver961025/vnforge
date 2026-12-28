@@ -1,4 +1,4 @@
-//! YU-RIS (Yatohime / YPF) adapter — unpack only, documented limitations.
+//! YU-RIS (Yatohime / YPF) adapter — unpack, plain-text extraction, repack.
 //!
 //! Format facts taken from akaibu's `scheme/ypf.rs`
 //! (https://github.com/Forlos/akaibu) and its embedded
@@ -7,18 +7,27 @@
 //! Shift-JIS (version 500 additionally XOR 0x36); the stored `name_size`
 //! byte S satisfies `table[!S] == real_length` where `table` is the
 //! per-version decrypt table (we ship v481's table as data).
-//! Repack and YBN script text extraction are NOT implemented — documented
-//! as planned; the spec explicitly forbids inventing formats without a
+//!
+//! Entry record: `unk0 u32 · name_size u8 · name · unk1 u8 · flags u8 ·
+//! file_size u32 · stored_size u32 · offset u64 · unk2 u32` (akaibu field
+//! names; the three unk values are copied verbatim on repack). Repack
+//! rebuilds the entry table with recomputed absolute offsets; unmodified
+//! entries keep their stored blob + flags verbatim and only translated
+//! plain-text entries are re-stored uncompressed (flags 0).
+//!
+//! YBN script text extraction is NOT implemented — documented as a
+//! limitation; the spec explicitly forbids inventing formats without a
 //! fixture/reference, and YBN script semantics (string pools, opcodes) are
-//! not public. `extract_text` therefore returns empty with a log note.
+//! not public. Plain `.txt`/`.s` entries go through the generic line
+//! heuristic (same policy as the majiro/livemaker adapters).
 
 use std::path::Path;
 
 use rayon::prelude::*;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
+    UnpackReport, VnforgeError,
 };
 
 /// Decrypt-name table for archive_version 481 (from akaibu's
@@ -28,6 +37,13 @@ mod table {
     include!("ypf_table_481.rs");
 }
 pub(crate) use table::TABLE_481;
+
+/// The stored name-length byte: `TABLE_481[!S] == real_len` (the exact
+/// inverse of the parse-time lookup; None for lengths the v481 table
+/// cannot encode, which then fail with a typed engine error).
+fn name_length_byte(real_len: usize) -> Option<u8> {
+    (0u8..=255).find(|&s| TABLE_481[(!s) as usize] as usize == real_len)
+}
 
 struct Cursor<'a> {
     b: &'a [u8],
@@ -42,23 +58,26 @@ impl<'a> Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     fn u32(&mut self) -> Result<u32> {
-        let s = self.b.get(self.pos..self.pos + 4).ok_or_else(|| {
-            VnforgeError::parse(self.pos as u64, "u32", "EOF")
-        })?;
+        let s = self
+            .b
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| VnforgeError::parse(self.pos as u64, "u32", "EOF"))?;
         self.pos += 4;
         Ok(u32::from_le_bytes(s.try_into().unwrap()))
     }
     fn u8(&mut self) -> Result<u8> {
-        let v = *self.b.get(self.pos).ok_or_else(|| {
-            VnforgeError::parse(self.pos as u64, "u8", "EOF")
-        })?;
+        let v = *self
+            .b
+            .get(self.pos)
+            .ok_or_else(|| VnforgeError::parse(self.pos as u64, "u8", "EOF"))?;
         self.pos += 1;
         Ok(v)
     }
     fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
-        let s = self.b.get(self.pos..self.pos + n).ok_or_else(|| {
-            VnforgeError::parse(self.pos as u64, "bytes", "EOF")
-        })?;
+        let s = self
+            .b
+            .get(self.pos..self.pos + n)
+            .ok_or_else(|| VnforgeError::parse(self.pos as u64, "bytes", "EOF"))?;
         self.pos += n;
         Ok(s)
     }
@@ -71,6 +90,10 @@ struct YpfEntry {
     file_size: u32,
     stored_size: u32,
     offset: u64,
+    /// Verbatim unknown fields (akaibu `unk0`, `unk1`, `unk2`).
+    unk0: u32,
+    unk1: u8,
+    unk2: u32,
 }
 
 fn inflate(data: &[u8]) -> Result<Vec<u8>> {
@@ -82,7 +105,7 @@ fn inflate(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn parse_ypf(data: Vec<u8>) -> Result<(u32, Vec<YpfEntry>)> {
+fn parse_ypf(data: Vec<u8>) -> Result<(u32, usize, Vec<YpfEntry>)> {
     if data.len() < 32 || &data[..4] != b"YPF\x00" {
         return Err(VnforgeError::parse(0, "YPF\\0 magic", "other bytes"));
     }
@@ -97,21 +120,25 @@ fn parse_ypf(data: Vec<u8>) -> Result<(u32, Vec<YpfEntry>)> {
     let entry_count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
     let entry_table_size = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
     if 32 + entry_table_size > data.len() {
-        return Err(VnforgeError::parse(12, "entry table within file", "out of bounds"));
+        return Err(VnforgeError::parse(
+            12,
+            "entry table within file",
+            "out of bounds",
+        ));
     }
     let mut c = Cursor::new(&data[32..32 + entry_table_size]);
     let mut entries = Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
-        let _unk0 = c.u32()?;
+        let unk0 = c.u32()?;
         let stored_size_byte = c.u8()?;
         let real_len = TABLE_481[(!stored_size_byte) as usize] as usize;
         let enc_name = c.bytes(real_len)?.to_vec();
-        let _unk1 = c.u8()?;
+        let unk1 = c.u8()?;
         let flags = c.u8()?;
         let file_size = c.u32()?;
         let stored = c.u32()?;
         let offset = u64::from_le_bytes(c.bytes(8)?.try_into().unwrap());
-        let _unk2 = c.u32()?;
+        let unk2 = c.u32()?;
         let name = decode_name(&enc_name, version);
         entries.push(YpfEntry {
             name,
@@ -119,9 +146,12 @@ fn parse_ypf(data: Vec<u8>) -> Result<(u32, Vec<YpfEntry>)> {
             file_size,
             stored_size: stored,
             offset,
+            unk0,
+            unk1,
+            unk2,
         });
     }
-    Ok((version, entries))
+    Ok((version, entry_table_size, entries))
 }
 
 fn decode_name(enc: &[u8], version: u32) -> String {
@@ -131,9 +161,59 @@ fn decode_name(enc: &[u8], version: u32) -> String {
             *b ^= 0x36;
         }
     }
-    raw.iter().position(|&b| b == 0).map(|z| raw.truncate(z));
+    if let Some(z) = raw.iter().position(|&b| b == 0) {
+        raw.truncate(z);
+    }
     let (cow, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
     cow.replace('\\', "/")
+}
+
+/// Encodes an entry name back to its stored form (bitwise-NOT Shift-JIS).
+fn encode_name(name: &str) -> Vec<u8> {
+    let backslashed = name.replace('/', "\\");
+    let nb = encoding_rs::SHIFT_JIS.encode(&backslashed).0;
+    nb.iter().map(|b| !b).collect()
+}
+
+fn is_plain_text(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".txt") || lower.ends_with(".s")
+}
+
+fn text_entries(data: &[u8], entries: &[YpfEntry]) -> Result<Vec<TextEntry>> {
+    let mut out = Vec::new();
+    for e in entries {
+        if !is_plain_text(&e.name) {
+            continue;
+        }
+        let stored = stored_bytes(data, e)?;
+        let bytes = if e.compressed {
+            inflate(stored)?
+        } else {
+            stored.to_vec()
+        };
+        let (text, _, _) = encoding_rs::SHIFT_JIS.decode(&bytes);
+        for (i, line) in text.lines().enumerate() {
+            if line.contains('「') || line.contains('。') || line.contains('、') {
+                out.push(TextEntry {
+                    id: format!("{}:{}", e.name, i + 1),
+                    source: line.to_string(),
+                    context: Some(format!("line {} in {}", i + 1, e.name)),
+                    encoding: TextEncoding::ShiftJis,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn stored_bytes<'a>(data: &'a [u8], e: &YpfEntry) -> Result<&'a [u8]> {
+    let start = e.offset as usize;
+    let end = start
+        .checked_add(e.stored_size as usize)
+        .ok_or_else(|| VnforgeError::engine("yu-ris", "entry size overflow"))?;
+    data.get(start..end)
+        .ok_or_else(|| VnforgeError::parse(e.offset, "entry within file", "out of bounds"))
 }
 
 pub struct YurisAdapter;
@@ -146,9 +226,16 @@ impl EngineAdapter for YurisAdapter {
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 4);
         if head.as_slice() == b"YPF\x00" {
-            Some(Detection::certain("yu-ris", vec!["magic `YPF\\0` at offset 0".into()]))
+            Some(Detection::certain(
+                "yu-ris",
+                vec!["magic `YPF\\0` at offset 0".into()],
+            ))
         } else if path.extension().and_then(|e| e.to_str()) == Some("ypf") {
-            Some(Detection::heuristic("yu-ris", 0.3, vec!["`.ypf` extension".into()]))
+            Some(Detection::heuristic(
+                "yu-ris",
+                0.3,
+                vec!["`.ypf` extension".into()],
+            ))
         } else {
             None
         }
@@ -156,18 +243,12 @@ impl EngineAdapter for YurisAdapter {
 
     fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let (_v, entries) = parse_ypf(data.clone())?;
+        let (_v, _t, entries) = parse_ypf(data.clone())?;
         std::fs::create_dir_all(output_dir).map_err(|e| VnforgeError::io(output_dir, e))?;
         let results: Vec<Result<(String, u64)>> = entries
             .par_iter()
             .map(|e| {
-                let start = e.offset as usize;
-                let end = start
-                    .checked_add(e.stored_size as usize)
-                    .ok_or_else(|| VnforgeError::engine("yu-ris", "entry size overflow"))?;
-                let stored = data.get(start..end).ok_or_else(|| {
-                    VnforgeError::parse(e.offset, "entry within file", "out of bounds")
-                })?;
+                let stored = stored_bytes(&data, e)?;
                 let bytes = if e.compressed { inflate(stored)? } else { stored.to_vec() };
                 if bytes.len() != e.file_size as usize {
                     tracing::warn!(entry = %e.name, "size mismatch: index {} != decompressed {}", e.file_size, bytes.len());
@@ -191,18 +272,113 @@ impl EngineAdapter for YurisAdapter {
         Ok(report)
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let (_v, _t, entries) = parse_ypf(data.clone())?;
         // YBN script string pools are not publicly documented; per the
-        // "do not invent formats" rule we return empty rather than guess.
-        tracing::warn!("yu-ris: .ybn script text extraction not implemented (planned)");
-        Ok(Vec::new())
+        // "do not invent formats" rule only plain-text entries are scanned.
+        text_entries(&data, &entries)
     }
 
-    fn repack(&self, _input: &Path, _translations: &TranslationMap, _output: &Path) -> Result<()> {
-        Err(VnforgeError::Unsupported {
-            engine: "yu-ris",
-            op: "repack",
-        })
+    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        if translations.is_empty() {
+            std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
+            return Ok(());
+        }
+        let (version, _table_size, entries) = parse_ypf(data.clone())?;
+        // Per entry: stored payload + compressed flag + logical size.
+        // Unmodified entries keep their stored blob verbatim (unk fields
+        // copied); translated plain-text entries are re-stored uncompressed.
+        let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+        let mut flags: Vec<bool> = Vec::with_capacity(entries.len());
+        let mut file_sizes: Vec<u32> = Vec::with_capacity(entries.len());
+        for e in &entries {
+            let mut blob = stored_bytes(&data, e)?.to_vec();
+            let mut compressed = e.compressed;
+            let mut file_size = e.file_size;
+            if is_plain_text(&e.name) {
+                let id_prefix = format!("{}:", e.name);
+                if translations.keys().any(|k| k.starts_with(&id_prefix)) {
+                    let stored = stored_bytes(&data, e)?;
+                    let plain = if e.compressed {
+                        inflate(stored)?
+                    } else {
+                        stored.to_vec()
+                    };
+                    let (text, _, _) = encoding_rs::SHIFT_JIS.decode(&plain);
+                    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+                    let mut changed = false;
+                    for (i, line) in lines.iter_mut().enumerate() {
+                        let id = format!("{}:{}", e.name, i + 1);
+                        if let Some(t) = translations.get(&id) {
+                            *line = t.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        blob = TextEncoding::ShiftJis.encode(&lines.join("\n"));
+                        compressed = false;
+                        file_size = blob.len() as u32;
+                    }
+                }
+            }
+            blobs.push(blob);
+            flags.push(compressed);
+            file_sizes.push(file_size);
+        }
+        // Records are `4 + 1 + name + 1 + 1 + 4 + 4 + 8 + 4` bytes (27 +
+        // name length); the
+        // first payload starts right after header (32) + entry table.
+        let names: Vec<Vec<u8>> = entries.iter().map(|e| encode_name(&e.name)).collect();
+        let s_bytes: Vec<Option<u8>> = names.iter().map(|n| name_length_byte(n.len())).collect();
+        for (i, s) in s_bytes.iter().enumerate() {
+            if s.is_none() {
+                return Err(VnforgeError::engine(
+                    "yu-ris",
+                    format!(
+                        "name {} not encodable with the v481 length table",
+                        entries[i].name
+                    ),
+                ));
+            }
+        }
+        let table_size: usize = names.iter().map(|n| 27 + n.len()).sum();
+        let mut cur = 32u64 + table_size as u64;
+        let mut records: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            let off = cur;
+            cur = cur
+                .checked_add(blobs[i].len() as u64)
+                .ok_or_else(|| VnforgeError::engine("yu-ris", "archive size overflow"))?;
+            let mut rec = Vec::with_capacity(27 + names[i].len());
+            rec.extend_from_slice(&e.unk0.to_le_bytes());
+            rec.push(s_bytes[i].unwrap());
+            rec.extend_from_slice(&names[i]);
+            rec.push(e.unk1);
+            rec.push(u8::from(flags[i]));
+            rec.extend_from_slice(&file_sizes[i].to_le_bytes());
+            rec.extend_from_slice(&(blobs[i].len() as u32).to_le_bytes());
+            rec.extend_from_slice(&off.to_le_bytes());
+            rec.extend_from_slice(&e.unk2.to_le_bytes());
+            records.push(rec);
+        }
+        let mut out = Vec::with_capacity(cur as usize);
+        out.extend_from_slice(b"YPF\x00");
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(table_size as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 12]);
+        debug_assert_eq!(out.len(), 32);
+        for rec in &records {
+            out.extend_from_slice(rec);
+        }
+        for blob in &blobs {
+            out.extend_from_slice(blob);
+        }
+        std::fs::write(output, out).map_err(|e| VnforgeError::io(output, e))?;
+        Ok(())
     }
 }
 
@@ -211,24 +387,94 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name)
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
     }
 
     #[test]
     fn unpack_ypf_fixture() {
         let dir = tempfile::tempdir().unwrap();
-        let rep = YurisAdapter.unpack(&fixture("yuris.ypf"), dir.path()).unwrap();
-        assert_eq!(rep.files, 2);
+        let rep = YurisAdapter
+            .unpack(&fixture("yuris.ypf"), dir.path())
+            .unwrap();
+        assert_eq!(rep.files, 3);
         let raw = std::fs::read(dir.path().join("scenario/first.ybn")).unwrap();
         let (ybn, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
         assert!(ybn.contains("こんにちは、世界。"));
+        let txt = std::fs::read(dir.path().join("readme.txt")).unwrap();
+        assert!(txt.starts_with(&TextEncoding::ShiftJis.encode("「ゆーりす」の説明。")));
     }
 
     #[test]
-    fn repack_unsupported_is_typed_error() {
+    fn plain_text_extraction_covers_txt_entries() {
+        let entries = YurisAdapter.extract_text(&fixture("yuris.ypf")).unwrap();
+        assert!(
+            entries.iter().any(|e| e.source.contains("ゆーりす")),
+            "got {:?}",
+            entries.iter().map(|e| e.source.clone()).collect::<Vec<_>>()
+        );
+        assert!(entries.iter().any(|e| e.source.contains("二行目")));
+        // YBN opcodes stay out (undocumented — no guessed entries)
+        assert!(entries.iter().all(|e| e.id.starts_with("readme.txt")));
+    }
+
+    #[test]
+    fn roundtrip_empty_is_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.ypf");
+        YurisAdapter
+            .repack(&fixture("yuris.ypf"), &TranslationMap::new(), &out)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(fixture("yuris.ypf")).unwrap(),
+            std::fs::read(out).unwrap()
+        );
+    }
+
+    #[test]
+    fn translated_repack_rebuilds_and_reparses() {
+        // Translate the .txt line; the compressed .ybn and the raw .png keep
+        // their stored blobs verbatim and the archive must re-parse with the
+        // translation applied.
+        let entries = YurisAdapter.extract_text(&fixture("yuris.ypf")).unwrap();
+        let mut map = TranslationMap::new();
+        for e in &entries {
+            if e.source.contains("ゆーりす") {
+                map.insert(e.id.clone(), "「YU-RIS」 translated.".into());
+            }
+        }
+        assert!(!map.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.ypf");
+        YurisAdapter
+            .repack(&fixture("yuris.ypf"), &map, &out)
+            .unwrap();
+        let reparsed = YurisAdapter.extract_text(&out).unwrap();
+        assert!(reparsed.iter().any(|e| e.source.contains("YU-RIS")));
+        assert!(reparsed.iter().any(|e| e.source.contains("二行目")));
+        // the .ybn payload survives byte-identically
+        let old = std::fs::read(fixture("yuris.ypf")).unwrap();
+        let new = std::fs::read(&out).unwrap();
+        let old_ybn = {
+            let (_, _, es) = parse_ypf(old.clone()).unwrap();
+            let e = es.iter().find(|e| e.name == "scenario/first.ybn").unwrap();
+            stored_bytes(&old, e).unwrap().to_vec()
+        };
+        assert!(
+            new.windows(old_ybn.len()).any(|w| w == old_ybn),
+            "compressed .ybn blob not preserved verbatim"
+        );
+    }
+
+    #[test]
+    fn corrupt_magic_errors_typed() {
+        let data = std::fs::read(fixture("yuris.ypf")).unwrap();
+        let mut bad = data.clone();
+        bad[0] = b'X';
         assert!(matches!(
-            YurisAdapter.repack(Path::new("x"), &TranslationMap::new(), Path::new("y")),
-            Err(VnforgeError::Unsupported { .. })
+            parse_ypf(bad).unwrap_err(),
+            VnforgeError::Parse { .. }
         ));
     }
 }

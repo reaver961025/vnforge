@@ -120,8 +120,7 @@ pub(crate) fn decrypt_entry(
                 }
             }
         }
-        "hash" | "natsupochi" | "poringsoft" | "sourire" | "haikuo" | "festival"
-        | "hybrid" => {
+        "hash" | "natsupochi" | "poringsoft" | "sourire" | "haikuo" | "festival" | "hybrid" => {
             let k: u8 = match scheme {
                 "hash" => hash as u8,
                 "natsupochi" => (hash >> 3) as u8,
@@ -307,8 +306,7 @@ pub(crate) fn decrypt_entry(
         }
         s if s.starts_with("smile") => {
             // SmileCrypt(key_xor, first_xor, zero_xor).
-            let (kxor, first, zero) = resolve_smile(scheme)
-                .ok_or_else(|| bad_scheme(scheme))?;
+            let (kxor, first, zero) = resolve_smile(scheme).ok_or_else(|| bad_scheme(scheme))?;
             let h = hash ^ kxor;
             let mut k = (h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) as u8;
             if k == 0 {
@@ -383,14 +381,12 @@ pub(crate) fn decrypt_entry(
             // per-game material; passed as `gensou:<key1-hex>:<k2a,k2b,...>`
             // (GARbro Init also leaves btext.dll / initialize.tjs
             // plaintext — the adapter skips those names).
-            let (key1, key2) = resolve_gensou(scheme)
-                .ok_or_else(|| bad_scheme(scheme))?;
+            let (key1, key2) = resolve_gensou(scheme).ok_or_else(|| bad_scheme(scheme))?;
             for (i, b) in data.iter_mut().enumerate() {
                 let off16 = ((offset + i as u64) & 0xFFFF) as u32;
                 let row = key2[(off16 >> 3) as usize % key2.len()];
                 let idx = ((row >> ((off16 & 7) << 2)) & 0xF) as usize;
-                let k = key1[idx & (key1.len() - 1)]
-                    ^ (((row ^ hash) >> ((off16 & 3) << 3)) as u8);
+                let k = key1[idx & (key1.len() - 1)] ^ (((row ^ hash) >> ((off16 & 3) << 3)) as u8);
                 *b ^= k;
             }
         }
@@ -418,11 +414,14 @@ pub(crate) fn encrypt_entry(
 ) -> Result<()> {
     match scheme {
         // Symmetric families: identical to decrypt.
-        "hash" | "natsupochi" | "poringsoft" | "sourire" | "haikuo" | "festival"
-        | "hybrid" | "fate" | "okiba" | "damegane" | "nephrite" | "alteredpink"
-        | "applique" | "hibiki" | "exa" | "yuzu" | "highrunning" | "kiss"
-        | "mado" | "akabei" => decrypt_entry(scheme, key, offset, data),
-        s if s.starts_with("smx") || s.starts_with("smile") || s.starts_with("puca")
+        "hash" | "natsupochi" | "poringsoft" | "sourire" | "haikuo" | "festival" | "hybrid"
+        | "fate" | "okiba" | "damegane" | "nephrite" | "alteredpink" | "applique" | "hibiki"
+        | "exa" | "yuzu" | "highrunning" | "kiss" | "mado" | "akabei" => {
+            decrypt_entry(scheme, key, offset, data)
+        }
+        s if s.starts_with("smx")
+            || s.starts_with("smile")
+            || s.starts_with("puca")
             || s.starts_with("gensou") =>
         {
             decrypt_entry(s, key, offset, data)
@@ -663,13 +662,38 @@ fn resolve_gensou(scheme: &str) -> Option<(Vec<u8>, Vec<u32>)> {
 }
 
 pub(crate) const SCHEMES: &[&str] = &[
-    "fate", "hash", "mizukake", "flyingshine", "okiba", "dieselmine", "damegane",
-    "nephrite", "alteredpink", "natsupochi", "poringsoft", "applique", "sourire",
-    "hibiki", "haikuo", "exa", "yuzu", "highrunning", "kiss", "festival",
-    "pinpoint", "hybrid", "mado", "akabei",
+    "fate",
+    "hash",
+    "mizukake",
+    "flyingshine",
+    "okiba",
+    "dieselmine",
+    "damegane",
+    "nephrite",
+    "alteredpink",
+    "natsupochi",
+    "poringsoft",
+    "applique",
+    "sourire",
+    "hibiki",
+    "haikuo",
+    "exa",
+    "yuzu",
+    "highrunning",
+    "kiss",
+    "festival",
+    "pinpoint",
+    "hybrid",
+    "mado",
+    "akabei",
     // parameterized (accept `@Title` from the embedded database or
     // explicit `:params`): smx, smile, stripe, xor, puca, gensou.
-    "smx", "smile", "stripe", "xor", "puca", "gensou",
+    "smx",
+    "smile",
+    "stripe",
+    "xor",
+    "puca",
+    "gensou",
 ];
 
 /// Whether a scheme string is valid (plain name, `name@Title` or
@@ -719,7 +743,10 @@ mod tests {
     use super::*;
 
     fn key() -> EntryKey {
-        EntryKey { hash: 0x1234_5678, name: "first.ks".into() }
+        EntryKey {
+            hash: 0x1234_5678,
+            name: "first.ks".into(),
+        }
     }
 
     #[test]
@@ -781,9 +808,19 @@ mod tests {
 
     #[test]
     fn scheme_validation_accepts_all_forms() {
-        for s in ["hash", "smx:3:3,5", "smx@Bura Bura", "akabei:123", "akabei@AI Love",
-                  "mado@Puramai Wars", "smile@Royal Garden", "stripe:175", "xor:53",
-                  "puca", "gensou:0102FF80:1,2"] {
+        for s in [
+            "hash",
+            "smx:3:3,5",
+            "smx@Bura Bura",
+            "akabei:123",
+            "akabei@AI Love",
+            "mado@Puramai Wars",
+            "smile@Royal Garden",
+            "stripe:175",
+            "xor:53",
+            "puca",
+            "gensou:0102FF80:1,2",
+        ] {
             assert!(scheme_is_supported(s), "{s} should be valid");
         }
         for s in ["nope", "smx:3", "stripe:x", "smx@", "gensou:ZZ"] {

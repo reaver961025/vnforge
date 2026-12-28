@@ -83,7 +83,10 @@ pub fn translations_from_json(json: &str) -> crate::Result<TranslationMap> {
                     let id = e.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
                         crate::VnforgeError::Translation("entry without string `id`".into())
                     })?;
-                    let t = e.get("translation").and_then(|v| v.as_str()).unwrap_or_default();
+                    let t = e
+                        .get("translation")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
                     map.insert(id.to_string(), t.to_string());
                 }
             } else {
@@ -99,7 +102,10 @@ pub fn translations_from_json(json: &str) -> crate::Result<TranslationMap> {
                 let id = e.get("id").and_then(|v| v.as_str()).ok_or_else(|| {
                     crate::VnforgeError::Translation("entry without string `id`".into())
                 })?;
-                let t = e.get("translation").and_then(|v| v.as_str()).unwrap_or_default();
+                let t = e
+                    .get("translation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
                 map.insert(id.to_string(), t.to_string());
             }
         }

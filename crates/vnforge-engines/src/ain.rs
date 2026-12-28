@@ -89,12 +89,12 @@ impl Mt19937 {
             }
             for kk in MT_N - MT_M..MT_N - 1 {
                 let y = (self.mt[kk] & UPPER_MASK) | (self.mt[kk + 1] & LOWER_MASK);
-                self.mt[kk] = self.mt[kk - (MT_N - MT_M)]
-                    ^ (y >> 1)
-                    ^ if y & 1 != 0 { MATRIX_A } else { 0 };
+                self.mt[kk] =
+                    self.mt[kk - (MT_N - MT_M)] ^ (y >> 1) ^ if y & 1 != 0 { MATRIX_A } else { 0 };
             }
             let y = (self.mt[MT_N - 1] & UPPER_MASK) | (self.mt[0] & LOWER_MASK);
-            self.mt[MT_N - 1] = self.mt[MT_M - 1] ^ (y >> 1) ^ if y & 1 != 0 { MATRIX_A } else { 0 };
+            self.mt[MT_N - 1] =
+                self.mt[MT_M - 1] ^ (y >> 1) ^ if y & 1 != 0 { MATRIX_A } else { 0 };
             self.mti = 0;
         }
         let mut y = self.mt[self.mti];
@@ -145,7 +145,9 @@ struct Section {
 const AIN_STRING: i32 = 12;
 const AIN_STRUCT: i32 = 13;
 /// `AIN_REF_TYPE` case list: every `ref …` type.
-const REF_TYPES: [i32; 20] = [18, 19, 20, 21, 22, 23, 24, 25, 27, 31, 32, 47, 51, 52, 55, 59, 60, 67, 69, 80];
+const REF_TYPES: [i32; 20] = [
+    18, 19, 20, 21, 22, 23, 24, 25, 27, 31, 32, 47, 51, 52, 55, 59, 60, 67, 69, 80,
+];
 const AIN_DELEGATE: i32 = 63;
 const AIN_ARRAY: i32 = 79;
 
@@ -278,7 +280,11 @@ impl Reader {
 
     fn read_variables(&mut self, ain: &Ain, count: i32) -> Result<()> {
         if count < 0 || count > 0x10_0000 {
-            return Err(bad(self.index as u64, "sane variable count", &count.to_string()));
+            return Err(bad(
+                self.index as u64,
+                "sane variable count",
+                &count.to_string(),
+            ));
         }
         for _ in 0..count {
             self.read_variable(ain)?;
@@ -402,7 +408,9 @@ fn sjis(text: &str) -> Vec<u8> {
     if had_errors {
         // The engine can only render CP932; unreprepresentable characters
         // were substituted by the encoder.
-        tracing::warn!("ain: translation contains characters outside CP932; encoder substituted them");
+        tracing::warn!(
+            "ain: translation contains characters outside CP932; encoder substituted them"
+        );
     }
     cow.into_owned()
 }
@@ -450,7 +458,11 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
             "FUNC" => {
                 let count = reader.read_i32()?;
                 if count < 0 || count > 0x10_0000 {
-                    return Err(bad(reader.index as u64, "sane function count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane function count",
+                        &count.to_string(),
+                    ));
                 }
                 for _ in 0..count {
                     let name = reader.read_function(&mut ain)?;
@@ -460,7 +472,11 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
             "GLOB" => {
                 let count = reader.read_i32()?;
                 if count < 0 || count > 0x10_0000 {
-                    return Err(bad(reader.index as u64, "sane global count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane global count",
+                        &count.to_string(),
+                    ));
                 }
                 for _ in 0..count {
                     reader.skip_string()?;
@@ -476,7 +492,11 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
             "GSET" => {
                 let count = reader.read_i32()?;
                 if count < 0 || count > 0x10_0000 {
-                    return Err(bad(reader.index as u64, "sane initval count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane initval count",
+                        &count.to_string(),
+                    ));
                 }
                 for _ in 0..count {
                     reader.read_i32()?; // global_index
@@ -491,7 +511,11 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
             "STRT" => {
                 let count = reader.read_i32()?;
                 if count < 0 || count > 0x10_0000 {
-                    return Err(bad(reader.index as u64, "sane struct count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane struct count",
+                        &count.to_string(),
+                    ));
                 }
                 for _ in 0..count {
                     reader.skip_string()?; // name
@@ -530,13 +554,21 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
                 let count = reader.read_i32()?;
                 let _msg1_uk = reader.read_i32()?;
                 if count < 0 || count > 0x10_0000 {
-                    return Err(bad(reader.index as u64, "sane message count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane message count",
+                        &count.to_string(),
+                    ));
                 }
                 let mut messages = Vec::with_capacity(count as usize);
                 for _ in 0..count {
                     let len = reader.read_i32()?;
                     if len < 0 || len as usize > reader.buf.len() {
-                        return Err(bad(reader.index as u64, "sane message length", &len.to_string()));
+                        return Err(bad(
+                            reader.index as u64,
+                            "sane message length",
+                            &len.to_string(),
+                        ));
                     }
                     let enc = reader.read_bytes(len as usize)?;
                     messages.push(msg1_decode(&enc));
@@ -553,7 +585,11 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
             "HLL0" => {
                 let count = reader.read_i32()?;
                 if count < 0 || count > 0x1_0000 {
-                    return Err(bad(reader.index as u64, "sane library count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane library count",
+                        &count.to_string(),
+                    ));
                 }
                 for _ in 0..count {
                     reader.skip_string()?; // library name
@@ -573,7 +609,11 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
             "SWI0" => {
                 let count = reader.read_i32()?;
                 if count < 0 || count > 0x10_0000 {
-                    return Err(bad(reader.index as u64, "sane switch count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane switch count",
+                        &count.to_string(),
+                    ));
                 }
                 for _ in 0..count {
                     reader.read_i32()?; // case_type
@@ -595,7 +635,11 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
             "SLBL" => {
                 let count = reader.read_i32()?;
                 if count < 0 || count > 0x10_0000 {
-                    return Err(bad(reader.index as u64, "sane label count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane label count",
+                        &count.to_string(),
+                    ));
                 }
                 for _ in 0..count {
                     reader.skip_string()?; // name
@@ -614,7 +658,11 @@ fn parse_ain(data: Vec<u8>) -> Result<Ain> {
                 let _size = reader.read_i32()?;
                 let count = reader.read_i32()?;
                 if count < 0 || count > 0x10_0000 {
-                    return Err(bad(reader.index as u64, "sane function-type count", &count.to_string()));
+                    return Err(bad(
+                        reader.index as u64,
+                        "sane function-type count",
+                        &count.to_string(),
+                    ));
                 }
                 for _ in 0..count {
                     reader.read_function_type(&ain)?;
@@ -703,7 +751,11 @@ fn open_ain(raw: &[u8]) -> Result<Vec<u8>> {
     if head.starts_with(b"VERS") {
         return Ok(raw.to_vec());
     }
-    Err(bad(0, "AI2 framing or MT19937-encrypted VERS", "unrecognized"))
+    Err(bad(
+        0,
+        "AI2 framing or MT19937-encrypted VERS",
+        "unrecognized",
+    ))
 }
 
 /// Re-applies the framing detected in the original file.

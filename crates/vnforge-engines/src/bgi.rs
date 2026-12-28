@@ -49,12 +49,16 @@ const DSC_TABLE: usize = 0x20; // start of the 512 code-length bytes
 const DSC_BITSTREAM: usize = DSC_TABLE + 512;
 
 fn le16(b: &[u8], off: usize) -> Result<u16> {
-    let s = b.get(off..off + 2).ok_or_else(|| bad(off as u64, "u16", "EOF"))?;
+    let s = b
+        .get(off..off + 2)
+        .ok_or_else(|| bad(off as u64, "u16", "EOF"))?;
     Ok(u16::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -106,10 +110,14 @@ fn parse_bgi(data: &[u8]) -> Result<BgiArchive> {
         let size = le32(data, p + NAME_SIZE + 4)?;
         let abs = data_base + offset as u64;
         if abs + size as u64 > data.len() as u64 {
-            return Err(bad((p + NAME_SIZE) as u64, "entry within file", "out of bounds"));
+            return Err(bad(
+                (p + NAME_SIZE) as u64,
+                "entry within file",
+                "out of bounds",
+            ));
         }
-        let is_dsc = size as usize > 0x220
-            && data.get(abs as usize..abs as usize + 16) == Some(DSC_MAGIC);
+        let is_dsc =
+            size as usize > 0x220 && data.get(abs as usize..abs as usize + 16) == Some(DSC_MAGIC);
         entries.push(BgiEntry {
             name: name.into_owned(),
             offset,
@@ -132,13 +140,18 @@ struct BgiKeyStream {
 
 impl BgiKeyStream {
     fn new(magic: u16, key: u32) -> Self {
-        Self { key, magic: u32::from(magic) << 16 }
+        Self {
+            key,
+            magic: u32::from(magic) << 16,
+        }
     }
 
     fn next(&mut self) -> u8 {
         let v0 = 20021u32.wrapping_mul(self.key & 0xffff);
         let mut v1 = self.magic | (self.key >> 16);
-        v1 = v1.wrapping_mul(20021).wrapping_add(self.key.wrapping_mul(346));
+        v1 = v1
+            .wrapping_mul(20021)
+            .wrapping_add(self.key.wrapping_mul(346));
         v1 = (v1.wrapping_add(v0 >> 16)) & 0xffff;
         self.key = (v1 << 16).wrapping_add(v0 & 0xffff).wrapping_add(1);
         v1 as u8
@@ -155,7 +168,11 @@ struct BitReader<'a> {
 
 impl<'a> BitReader<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0, bit: 0 }
+        Self {
+            data,
+            pos: 0,
+            bit: 0,
+        }
     }
 
     fn next_bit(&mut self) -> Option<u8> {
@@ -244,7 +261,11 @@ fn dsc_decompress(raw: &[u8]) -> Result<Vec<u8>> {
             }
             let (l, r) = (next_node_index, next_node_index + 1);
             if r >= hnodes.len() as i32 {
-                return Err(bad(DSC_TABLE as u64, "sane Huffman table", "too many nodes"));
+                return Err(bad(
+                    DSC_TABLE as u64,
+                    "sane Huffman table",
+                    "too many nodes",
+                ));
             }
             next_node_index += 2;
             nodes_index[child_index][(i * 2) as usize] = l;
@@ -274,7 +295,11 @@ fn dsc_decompress(raw: &[u8]) -> Result<Vec<u8>> {
                 hnodes[node].3 as usize
             };
             if node >= hnodes.len() {
-                return Err(bad(DSC_BITSTREAM as u64, "tree walk within bounds", "corrupt"));
+                return Err(bad(
+                    DSC_BITSTREAM as u64,
+                    "tree walk within bounds",
+                    "corrupt",
+                ));
             }
             if !hnodes[node].0 {
                 code = hnodes[node].1 as u16;
@@ -287,7 +312,8 @@ fn dsc_decompress(raw: &[u8]) -> Result<Vec<u8>> {
             // copies replicate byte-by-byte as the window advances.
             let bits12 = bits
                 .bits(12)
-                .ok_or_else(|| bad(DSC_BITSTREAM as u64, "12-bit offset", "EOF"))? as usize;
+                .ok_or_else(|| bad(DSC_BITSTREAM as u64, "12-bit offset", "EOF"))?
+                as usize;
             let dist = bits12 + 2;
             let count = (usize::from(code & 0xff)) + 2;
             if out.len() < dist {
@@ -518,6 +544,8 @@ mod tests {
             *b = 0;
         }
         let err = dsc_decompress(&stored).unwrap_err();
-        assert!(matches!(err, VnforgeError::Parse { .. }) || matches!(err, VnforgeError::Engine { .. }));
+        assert!(
+            matches!(err, VnforgeError::Parse { .. }) || matches!(err, VnforgeError::Engine { .. })
+        );
     }
 }

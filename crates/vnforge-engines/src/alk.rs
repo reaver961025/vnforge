@@ -27,7 +27,9 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -91,9 +93,9 @@ fn text_entries(data: &[u8], arc: &AlkArc) -> Result<Vec<TextEntry>> {
         // Japanese-bearing text surface as entries (not guessed at).
         let bytes = entry_bytes(data, e)?;
         let (text, _, _) = encoding_rs::SHIFT_JIS.decode(&bytes);
-        let interesting = text.lines().any(|l| {
-            l.contains('「') || l.contains('。') || l.contains('、')
-        });
+        let interesting = text
+            .lines()
+            .any(|l| l.contains('「') || l.contains('。') || l.contains('、'));
         if !interesting {
             continue;
         }

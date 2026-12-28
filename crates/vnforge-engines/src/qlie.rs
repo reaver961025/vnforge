@@ -87,8 +87,8 @@ fn decrypt_name_v2(name: &mut [u8]) {
 fn decrypt_entry_v1(data: &mut [u8]) {
     let arc_key: u32 = 0;
     let mut hash: u64 = 0xA73C_5F9D_A73C_5F9D;
-    let mut xor: u64 = (u64::from(arc_key ^ 0xFEC9_753E_u32)) << 32
-        | u64::from(arc_key ^ 0xFEC9_753E_u32);
+    let mut xor: u64 =
+        (u64::from(arc_key ^ 0xFEC9_753E_u32)) << 32 | u64::from(arc_key ^ 0xFEC9_753E_u32);
     for chunk in data.chunks_exact_mut(8) {
         let block = u64::from_le_bytes(chunk.try_into().unwrap());
         hash = padd_d(hash, 0xCE24_F523_CE24_F523) ^ xor;
@@ -118,8 +118,7 @@ fn decompress_1pc(input: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let is_16bit = input[4] & 1 != 0;
-    let output_length =
-        i32::from_le_bytes(input[8..12].try_into().unwrap()) as usize;
+    let output_length = i32::from_le_bytes(input[8..12].try_into().unwrap()) as usize;
     let mut output = vec![0u8; output_length];
     let mut node = [[0u8; 256]; 2];
     let mut child_node = [0u8; 256];
@@ -249,7 +248,9 @@ struct QlieArchive {
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
@@ -259,12 +260,20 @@ fn parse_qlie(data: &[u8]) -> Result<QlieArchive> {
     }
     let index_offset_end = data.len() - 0x1c;
     if data.get(index_offset_end..index_offset_end + FOOTER.len()) != Some(FOOTER) {
-        return Err(bad(index_offset_end as u64, "FilePackVer footer", "other bytes"));
+        return Err(bad(
+            index_offset_end as u64,
+            "FilePackVer footer",
+            "other bytes",
+        ));
     }
     let major = data[index_offset_end + 0xb].wrapping_sub(b'0');
     let minor = data[index_offset_end + 0xd].wrapping_sub(b'0');
     if data.get(index_offset_end + 0xc) != Some(&b'.') {
-        return Err(bad((index_offset_end + 0xc) as u64, "version dot", "other bytes"));
+        return Err(bad(
+            (index_offset_end + 0xc) as u64,
+            "version dot",
+            "other bytes",
+        ));
     }
     let enc = match (major, minor) {
         (1, _) => EncVersion::V1,
@@ -284,14 +293,22 @@ fn parse_qlie(data: &[u8]) -> Result<QlieArchive> {
     }
     let count = le32(data, index_offset_end + 0x10)? as usize;
     if count == 0 || count > 4096 {
-        return Err(bad((index_offset_end + 0x10) as u64, "sane entry count", &count.to_string()));
+        return Err(bad(
+            (index_offset_end + 0x10) as u64,
+            "sane entry count",
+            &count.to_string(),
+        ));
     }
     let idx_off_bytes = data
         .get(index_offset_end + 0x14..index_offset_end + 0x1c)
         .ok_or_else(|| bad((index_offset_end + 0x14) as u64, "i64", "EOF"))?;
     let idx_off = i64::from_le_bytes(idx_off_bytes.try_into().unwrap()) as usize;
     if idx_off >= data.len() {
-        return Err(bad((index_offset_end + 0x14) as u64, "index within file", "out of bounds"));
+        return Err(bad(
+            (index_offset_end + 0x14) as u64,
+            "index within file",
+            "out of bounds",
+        ));
     }
     let mut pos = idx_off;
     let mut entries = Vec::with_capacity(count);
@@ -335,9 +352,13 @@ fn parse_qlie(data: &[u8]) -> Result<QlieArchive> {
             encryption_method,
         });
     }
-    Ok(QlieArchive { entries, enc, dk: 0, decrypt_buf: None })
+    Ok(QlieArchive {
+        entries,
+        enc,
+        dk: 0,
+        decrypt_buf: None,
+    })
 }
-
 
 // ---------------------------------------------------------------------------
 // QLIE 3.x (FilePackVer3.0 / 3.1) — akaibu qliepack.rs semantics, ported
@@ -454,9 +475,7 @@ fn kf31_seed(file_name: &[u8], plen: usize, dk: u32) -> ([u8; 256], usize) {
     let mut b: u32 = 0x85F_532;
     let mut s: u32 = 0x33F_641;
     for i in 0..len_in_chars {
-        let d = u16::from_le_bytes(
-            file_name[i * 2..i * 2 + 2].try_into().unwrap(),
-        ) as u32;
+        let d = u16::from_le_bytes(file_name[i * 2..i * 2 + 2].try_into().unwrap()) as u32;
         let d = d.wrapping_shl(i as u32 & 7);
         b = b.wrapping_add(d);
         s ^= b;
@@ -481,9 +500,7 @@ fn kf31_seed(file_name: &[u8], plen: usize, dk: u32) -> ([u8; 256], usize) {
         av = ((temp as u32).wrapping_add((temp >> 32) as u32)) as u32;
         state[i * 4..i * 4 + 4].copy_from_slice(&av.to_le_bytes());
     }
-    let index = (u32::from_le_bytes(
-        state[0x34..0x38].try_into().unwrap(),
-    ) & 0xF) as usize;
+    let index = (u32::from_le_bytes(state[0x34..0x38].try_into().unwrap()) & 0xF) as usize;
     let index = index.wrapping_mul(8) & 0x7F;
     (state, index)
 }
@@ -502,9 +519,7 @@ fn decrypt_key_file3_1(src: &[u8], file_name: &[u8], dk: u32) -> Vec<u8> {
         for i in n..8 {
             block[i] = 0;
         }
-        let mm6 = u64::from_le_bytes(
-            state[index..index + 8].try_into().unwrap(),
-        );
+        let mm6 = u64::from_le_bytes(state[index..index + 8].try_into().unwrap());
         mm7 ^= mm6;
         mm7 = padd_d(mm7, mm6);
         let c = u64::from_le_bytes(block);
@@ -533,8 +548,7 @@ fn fill_decrypt_buf(key_buf: &[u8]) -> [u8; 0x400] {
             a = a.wrapping_neg();
         }
         let a = a.wrapping_mul((b + 7) as i32);
-        dest[i as usize * 4..i as usize * 4 + 4]
-            .copy_from_slice(&a.to_le_bytes());
+        dest[i as usize * 4..i as usize * 4 + 4].copy_from_slice(&a.to_le_bytes());
     }
     if key_buf.len() >= 0x80 {
         let mut s = ((key_buf[49] % 0x49) as u32).wrapping_add(0x80);
@@ -554,9 +568,7 @@ fn f31_seed(file_name: &[u8], plen: usize, dk: u32) -> ([u8; 256], usize) {
     let mut b: u32 = 0x86F_7E2;
     let mut s: u32 = 0x443_7F1;
     for i in 0..len_in_chars {
-        let d = u16::from_le_bytes(
-            file_name[i * 2..i * 2 + 2].try_into().unwrap(),
-        ) as u32;
+        let d = u16::from_le_bytes(file_name[i * 2..i * 2 + 2].try_into().unwrap()) as u32;
         let d = d.wrapping_shl(i as u32 & 7);
         b = b.wrapping_add(d);
         s ^= b;
@@ -579,9 +591,7 @@ fn f31_seed(file_name: &[u8], plen: usize, dk: u32) -> ([u8; 256], usize) {
         av = ((temp as u32).wrapping_add((temp >> 32) as u32)) as u32;
         state[i * 4..i * 4 + 4].copy_from_slice(&av.to_le_bytes());
     }
-    let index = (u32::from_le_bytes(
-        state[0x20..0x24].try_into().unwrap(),
-    ) & 0xD) as usize;
+    let index = (u32::from_le_bytes(state[0x20..0x24].try_into().unwrap()) & 0xD) as usize;
     let index = index.wrapping_mul(8) & 0x7F;
     (state, index)
 }
@@ -665,12 +675,18 @@ fn parse_qlie3(data: &[u8], enc: EncVersion) -> Result<QlieArchive> {
     // u32 iter_count + u32 unk + u32 unk + u32 data_size (+u32 compressed
     // for 1.4) = 32/36 bytes.
     let mut p = 10usize;
-    let _unk_u16 = le16(hash_data, p); p += 2;
-    let _unk_u32 = le32(hash_data, p)?; p += 4;
-    let iter_count = le32(hash_data, p)?; p += 4;
-    let _unk = le32(hash_data, p)?; p += 4;
-    let _unk2 = le32(hash_data, p)?; p += 4;
-    let data_size = le32(hash_data, p)? as usize; p += 4;
+    let _unk_u16 = le16(hash_data, p);
+    p += 2;
+    let _unk_u32 = le32(hash_data, p)?;
+    p += 4;
+    let iter_count = le32(hash_data, p)?;
+    p += 4;
+    let _unk = le32(hash_data, p)?;
+    p += 4;
+    let _unk2 = le32(hash_data, p)?;
+    p += 4;
+    let data_size = le32(hash_data, p)? as usize;
+    p += 4;
     let (compressed, blob_start) = if hv_minor == b'4' {
         (le32(hash_data, p)?, p + 4)
     } else {
@@ -682,9 +698,8 @@ fn parse_qlie3(data: &[u8], enc: EncVersion) -> Result<QlieArchive> {
         .ok_or_else(|| bad(blob_start as u64, "hash blob", "EOF"))?;
     let decrypted = decrypt_with_decrypt_key(blob, dk);
     let inner: Vec<u8> = if compressed == 1 {
-        decompress_1pc(&decrypted).ok_or_else(|| {
-            bad(0, "1PC compressed hash data", "decompress failed")
-        })?
+        decompress_1pc(&decrypted)
+            .ok_or_else(|| bad(0, "1PC compressed hash data", "decompress failed"))?
     } else {
         decrypted
     };
@@ -696,22 +711,28 @@ fn parse_qlie3(data: &[u8], enc: EncVersion) -> Result<QlieArchive> {
         if ip + 2 > inner.len() {
             return Err(bad(ip as u64, "hash entry count", "EOF"));
         }
-        let cnt = le16(&inner, ip); ip += 2;
+        let cnt = le16(&inner, ip);
+        ip += 2;
         for _ in 0..cnt {
             if ip + 2 > inner.len() {
                 return Err(bad(ip as u64, "name length", "EOF"));
             }
-            let nl = le16(&inner, ip) as usize; ip += 2;
+            let nl = le16(&inner, ip) as usize;
+            ip += 2;
             let wide = hv_minor == b'4';
             let nlen = if wide { nl * 2 } else { nl };
             if ip + nlen + 12 > inner.len() {
                 return Err(bad(ip as u64, "hash entry fields", "EOF"));
             }
-            let raw_name = inner[ip..ip + nlen].to_vec(); ip += nlen;
-            let id = u64::from_le_bytes(inner[ip..ip + 8].try_into().unwrap()); ip += 8;
-            let _unk = le32(&inner, ip); ip += 4;
+            let raw_name = inner[ip..ip + nlen].to_vec();
+            ip += nlen;
+            let id = u64::from_le_bytes(inner[ip..ip + 8].try_into().unwrap());
+            ip += 8;
+            let _unk = le32(&inner, ip);
+            ip += 4;
             let name = String::from_utf16(
-                &raw_name.chunks_exact(2)
+                &raw_name
+                    .chunks_exact(2)
                     .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
                     .collect::<Vec<u16>>(),
             )
@@ -737,19 +758,27 @@ fn parse_qlie3(data: &[u8], enc: EncVersion) -> Result<QlieArchive> {
         if q + 2 > ed.len() {
             return Err(bad(q as u64, "file entry name length", "EOF"));
         }
-        let nl = le16(ed, q) as usize; q += 2;
+        let nl = le16(ed, q) as usize;
+        q += 2;
         let wide = hv_minor == b'4';
         let nlen = if wide { nl * 2 } else { nl };
         if q + nlen + 28 > ed.len() {
             return Err(bad(q as u64, "file entry fields", "EOF"));
         }
-        let _ed_name = ed[q..q + nlen].to_vec(); q += nlen;
-        let offset = u64::from_le_bytes(ed[q..q + 8].try_into().unwrap()); q += 8;
-        let size = le32(ed, q)?; q += 4;
-        let unpacked = le32(ed, q)?; q += 4;
-        let is_packed = le32(ed, q)? != 0; q += 4;
-        let method = le32(ed, q)?; q += 4;
-        let _checksum = le32(ed, q)?; q += 4;
+        let _ed_name = ed[q..q + nlen].to_vec();
+        q += nlen;
+        let offset = u64::from_le_bytes(ed[q..q + 8].try_into().unwrap());
+        q += 8;
+        let size = le32(ed, q)?;
+        q += 4;
+        let unpacked = le32(ed, q)?;
+        q += 4;
+        let is_packed = le32(ed, q)? != 0;
+        q += 4;
+        let method = le32(ed, q)?;
+        q += 4;
+        let _checksum = le32(ed, q)?;
+        q += 4;
         if offset + size as u64 > data.len() as u64 {
             return Err(bad(q as u64, "entry within file", "out of bounds"));
         }
@@ -1020,7 +1049,9 @@ mod tests {
     fn v31_key_hash_matches_generator() {
         // 16-byte reference vector computed with the generator's Python
         // twin (see tests/fixtures/gen_qlie3.py): dk16 = 0x7a7d68e.
-        let km16: [u8; 16] = [11, 48, 85, 122, 159, 196, 233, 14, 51, 88, 125, 162, 199, 236, 17, 54];
+        let km16: [u8; 16] = [
+            11, 48, 85, 122, 159, 196, 233, 14, 51, 88, 125, 162, 199, 236, 17, 54,
+        ];
         let dk16 = generate_decrypt_key3_1(&km16);
         assert_eq!(dk16, 0x7a7d68e, "16-byte key vector failed");
         let data = std::fs::read(fixture("qlie3.pack")).unwrap();

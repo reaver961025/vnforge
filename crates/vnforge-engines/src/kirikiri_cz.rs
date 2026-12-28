@@ -37,8 +37,7 @@ const CZ_MAGIC: u32 = 0xA590_D7FD;
 const CZ_IV_SEED: u32 = 0xBFBF_BFBF;
 const CZ_HEADER_KEY: [u8; 4] = [0x9D, 0x1D, 0x9A, 0xF2];
 const CZ_DEFAULT_KEY: [u8; 16] = [
-    0x91, 0x10, 0xFC, 0x75, 0x45, 0x8F, 0xB5, 0xE6,
-    0xFE, 0xAC, 0xBA, 0x44, 0x76, 0x58, 0xC2, 0x1A,
+    0x91, 0x10, 0xFC, 0x75, 0x45, 0x8F, 0xB5, 0xE6, 0xFE, 0xAC, 0xBA, 0x44, 0x76, 0x58, 0xC2, 0x1A,
 ];
 
 type CbcDec = cbc::Decryptor<aes::Aes128>;
@@ -145,13 +144,13 @@ pub(crate) fn cz_filter(stream: &[u8], unpacked_size: u64) -> Option<Vec<u8>> {
     let padded_size = packed - 5;
     let original_size =
         padded_size.wrapping_sub((data[padded_size + 1] ^ data[padded_size]) as usize);
-    let iv_seed = u32::from_le_bytes(
-        data[padded_size + 1..padded_size + 5].try_into().ok()?,
-    ) ^ CZ_IV_SEED;
+    let iv_seed =
+        u32::from_le_bytes(data[padded_size + 1..padded_size + 5].try_into().ok()?) ^ CZ_IV_SEED;
     if original_size > padded_size {
         return None;
     }
-    let plain = aes_cbc_decrypt(&data[..padded_size], &cz_create_iv(iv_seed), original_size).ok()?;
+    let plain =
+        aes_cbc_decrypt(&data[..padded_size], &cz_create_iv(iv_seed), original_size).ok()?;
     if type_chars[0] == b'C' {
         use std::io::Read as _;
         let mut out = Vec::new();
@@ -201,8 +200,7 @@ mod tests {
         let payload = vec![b'X'; 512];
         let zlib_payload = {
             use std::io::Write as _;
-            let mut e =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
             e.write_all(&payload).unwrap();
             e.finish().unwrap()
         };
@@ -229,7 +227,10 @@ mod tests {
         stream.push(key ^ 0x11);
         stream.push(b'Z' ^ 0x7F);
         stream.push(b'Z' ^ 0x9A);
-        for &val in &[(payload.len() as u32).to_le_bytes(), (data.len() as u32).to_le_bytes()] {
+        for &val in &[
+            (payload.len() as u32).to_le_bytes(),
+            (data.len() as u32).to_le_bytes(),
+        ] {
             for i in 0..4 {
                 stream.push(val[i] ^ key ^ CZ_HEADER_KEY[i]);
             }

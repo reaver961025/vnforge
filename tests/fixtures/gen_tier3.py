@@ -569,16 +569,73 @@ def lm_obfuscate_names(names):
             idx += 1
     return bytes(out), stream
 
+# pylivemaker scramble.py LMScramble (== GARbro TpScramble) for the
+# LiveMaker Pro chunk-shuffle payloads.
+class LmScramble:
+    FACTORS = (0x7DD4FFC7, 0x5D4, 0x6F0, 0x13FB)
+    def __init__(self, seed=0):
+        if seed == 0:
+            seed = 0xFFFFFFFF
+        self.state = []
+        for _ in range(5):
+            seed ^= (seed << 13) & 0xFFFFFFFF
+            seed ^= seed >> 17
+            seed ^= (seed << 5) & 0xFFFFFFFF
+            self.state.append(seed)
+        for _ in range(19):
+            self.rand()
+    def rand(self):
+        x = (self.FACTORS[0] * self.state[3] + self.FACTORS[1] * self.state[2]
+             + self.FACTORS[2] * self.state[1] + self.FACTORS[3] * self.state[0]
+             + self.state[4]) & 0xFFFFFFFFFFFFFFFF
+        self.state[4] = x >> 32
+        self.state[3] = self.state[2]
+        self.state[2] = self.state[1]
+        self.state[1] = self.state[0]
+        self.state[0] = x & 0xFFFFFFFF
+        return self.state[0]
+    def random(self):
+        return self.rand() / 0x100000000
+    def randint(self, low, high):
+        return low + int(self.random() * (high - low + 1))
+    @classmethod
+    def randseq(cls, count, seed):
+        s = cls(seed)
+        values = list(range(count))
+        seq = [0] * count
+        i = 0
+        while values:
+            n = 0 if len(values) == 1 else s.randint(0, len(values) - 2)
+            seq[values.pop(n)] = i
+            i += 1
+        return seq
+
+def lm_scramble_bytes(data, chunk_size, stored_seed):
+    """Inverse of pylivemaker scramble.decrypt: stored chunk seq[p] := plain p."""
+    out = struct.pack("<iI", chunk_size, stored_seed)
+    if not data:
+        return out
+    n = (len(data) + chunk_size - 1) // chunk_size
+    seq = LmScramble.randseq(n, stored_seed ^ 0xF8EA)
+    chunks = [b""] * n
+    for p in range(n):
+        chunks[seq[p]] = data[p * chunk_size:(p + 1) * chunk_size]
+    return out + b"".join(chunks)
+
 def lm_build_exe():
     lsb = lm_build_lsb()
     import zlib as _z
     lsb_stored = _z.compress(lsb)
     txt = sjis("readme")
-    names = ["ゲームメイン.lsb", "readme.txt"]
+    # LiveMaker Pro entry (compress type 2): pylivemaker scramble.py
+    # LMScramble chunk-shuffle of a small LSB payload.
+    pro_lsb = lm_build_lsb()
+    pro_stored = lm_scramble_bytes(pro_lsb, 9, 0x5EED)
+    names = ["ゲームメイン.lsb", "readme.txt", "プロ.lsb"]
     enc_names, stream = lm_obfuscate_names(names)
     # Directory layout: 'vf' + version + count + names + offsets + types +
     # unk1 + checksums + encrypt flags + data.
-    count = 2
+    count = 3
     names_region = enc_names
     offsets_region_len = (count + 1) * 8
     stub_len = 0x40
@@ -587,7 +644,8 @@ def lm_build_exe():
     # Entry offsets are directory-relative (pylivemaker: archive_offset +
     # offset), so the first entry starts after the whole directory.
     dir_size = 10 + len(names_region) + offsets_region_len + count * (1 + 4 + 4 + 1)
-    offs = [dir_size, dir_size + len(lsb_stored), dir_size + len(lsb_stored) + len(txt)]
+    offs = [dir_size, dir_size + len(lsb_stored), dir_size + len(lsb_stored) + len(txt),
+            dir_size + len(lsb_stored) + len(txt) + len(pro_stored)]
     def crc32_py(data):
         crc = 0xFFFFFFFF
         for byte in data:
@@ -611,12 +669,12 @@ def lm_build_exe():
         high.append((0 if offs[i] < (1 << 32) else 0xFFFFFFFF) ^ key_hi)
     for i in range(count + 1):
         out += le32(low[i]) + le32(high[i])
-    out += bytes([0, 1])               # zlib + raw
-    out += le32(0) + le32(0)           # unk1
-    out += le32(crc32_py(lsb_stored)) + le32(crc32_py(txt))
-    out += bytes([0, 0])               # encrypt flags
+    out += bytes([0, 1, 2])           # zlib, raw, LM-Pro encrypted
+    out += le32(0) * 3                 # unk1
+    out += le32(crc32_py(lsb_stored)) + le32(crc32_py(txt)) + le32(crc32_py(pro_stored))
+    out += bytes([0, 0, 1])           # encrypt flags (nonzero for LM-Pro)
     assert len(out) == data_start, (len(out), data_start)
-    out += lsb_stored + txt
+    out += lsb_stored + txt + pro_stored
     out += le32(0x40) + b"lv"          # trailer: archive offset + 'lv'
     return bytes(out)
 

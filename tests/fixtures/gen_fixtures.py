@@ -111,6 +111,8 @@ def build_ypf(path):
         ("scenario\\first.ybn", True,
          "system.begin();\nこんにちは、世界。\n選択肢：はい / いいえ\n".encode("shift-jis")),
         ("data\\title.png", False, bytes(random.randrange(256) for _ in range(96))),
+        ("readme.txt", False,
+         "「ゆーりす」の説明。\n二行目のテキスト。\n".encode("shift-jis")),
     ]
     header_size = 32
     ypf_files = []

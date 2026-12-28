@@ -37,7 +37,7 @@ This project stands on the shoulders of these references (also cited inline in t
 | --- | --- | --- | --- | --- | --- |
 | Kirikiri | `.xp3` | ✅ | ✅ (byte-identical with empty map; rebuild path rewrites index) | ✅ `.ks` (Shift-JIS) | v1 & v2 headers; zlib segments; adler32 verified; **encrypted entries (protect flag 0x80000000)**: 24 plain + 6 parameterized GARbro `ICrypt` schemes (plus the cZ container filter) selected via `VNFORGE_KIRIKIRI_CRYPT` (see "Encrypted archives & external keys"), typed error if absent |
 | Ren'Py | `.rpa` | ✅ | ✅ (own pickle protocol-2 codec, XOR-correct offsets) | ✅ `.rpy` (UTF-8) | RPA-3.0; empty-translation repack is verbatim copy |
-| YU-RIS | `.ypf` | ✅ (v481 name table) | ❌ planned | ❌ planned | YBN string-pool semantics not publicly documented; documented limitation, not invented |
+| YU-RIS | `.ypf` | ✅ (v481 name table) | ✅ (records rebuilt, absolute offsets, unk fields verbatim; unmodified blobs verbatim, translated `.txt` re-stored raw) | ⚠️ plain `.txt`/`.s` only | YBN string-pool semantics not publicly documented; documented limitation, not invented |
 | NScripter | `.nsa` | ✅ | ✅ (rebuild uncompressed, GARbro writer layout; **encrypted NSAs re-encrypt on repack**) | ✅ `0.ks` (Shift-JIS) | big-endian index; ONScripter LZSS (MSB-first, ring 256, len j+2); SPB/NBZ = typed Unsupported; **whole-file password encryption (GARbro `EncryptedStream.cs`)**: per-block (1 KiB) RC4-style keystream keyed by MD5‖SHA1 of the block number, HMAC-SHA512 with the game password from `VNFORGE_NSCRYPTER_KEY` |
 | Artemis | `.pfs` | ✅ | ✅ (re-derives SHA1 key from rebuilt index) | ✅ `.txt` (UTF-8/SJIS fallback) | pf2/pf6/pf8; data XOR = SHA1(index), per-entry restart; SCR `.s` blob text undocumented |
 | Majiro | `.arc` | ✅ | ✅ (GARbro writer: CRC32-sorted records) | ⚠️ plain `.txt`/`.s` only | `MajiroArcV1-3.000`; CRC32 name hashes; `.mjo` string pool undocumented — not guessed |
@@ -52,11 +52,11 @@ This project stands on the shoulders of these references (also cited inline in t
 | Silky's AI6WIN | `.arc` | ✅ (LZSS entries decompress) | ✅ (stored rebuild) | ⚠️ plain `.txt` only | count BE + 0x104+12 entries; names stored obfuscated (`name[j] -= len+1-j`), BE size/unpacked/offset |
 | AliceSoft ALK | `.alk` | ✅ | ✅ | ⚠️ cp932 text-bearing rows only | `ALK0` + 8-byte offset/size rows, unnamed entries (`base#NNNN`, GARbro naming) |
 | Key/PAK | `.pak`/`.pck` | ✅ | ✅ (block-aligned rebuild, names region preserved) | ⚠️ plain `.txt` (UTF-16LE/SJIS sniff) | Siglus `Scene.pck` & RealLive family: block-aligned entries, optional UTF-8 names region (flags bit 1), index located by GARbro's first-offset scan |
-| LiveMaker | `.dat` (vff) | ✅ (zlib flag 0/3 decompress) | ✅ (names/offsets re-encrypted, zlib re-deflated) | ⚠️ plain `.txt` only | `vff` header; TpRandom keystream on names + offsets (seed 0x75D6EE39, reset between phases); chunk-shuffled flag-2 payloads = typed Unsupported (documented gap) |
+| LiveMaker | `.dat` (vff) | ✅ (zlib flag 0; flag 2/3 chunk-shuffle via the `TpScramble` port) | ✅ (names/offsets re-encrypted; unmodified blobs verbatim, translated `.txt` re-stored raw) | ⚠️ plain `.txt` only | `vff` header; TpRandom keystream on names + offsets (seed 0x75D6EE39, reset between phases); flag 2/3 payloads decode through the pylivemaker-verified `LMScramble` port (`livemaker_scramble`) |
 | RealLive | `SEEN.TXT` + loose `SEEN*.TXT` | ✅ (blocks re-emitted as plain KPRL; LZ77+mask decoded; xor2 keys embedded/statistically derived) | ✅ (byte-identical empty; same-size textout edits — jump targets are absolute) | ✅ textouts (cp932/GBK/…; RLdev metadata encoding honored) | rldev `bytecode.ml`+`archiver.ml` ≡ siglus_rs `reallive` ≡ RLVM, all little-endian; 10 000-entry TOC; AVG2000 (KP2K/0x1cc) headers parsed; `.pdt`/`.pdt11` → PNG; **`.gdb` = documented decision** (zero references, see roadmap) |
 | Siglus (ss-era) | `Scene.pck` (`pack_scn`) + `.ss` | ✅ (easy-link + compressed: easy/exe angou XOR + Siglus LZSS) | ✅ (byte-identical empty; translated = string-pool rebuild + re-chunk) | ✅ `CD_TEXT`/`CD_NAME` (UTF-16LE, XOR `28807*id`) | siglus_rs `scene_pck`/`scene_stream` ≡ FuckGalEngine `SceUnPacker`; 132-byte `S_tnm_scn_header`, 23×i32 pack header, opcode scan operand-exact |
 | AliceSoft .ain | `.ain` | ✅ (section dump: info/code/strings/messages/functions) | ✅ (byte-identical empty; STR0/MSG0/MSG1 splice, framing preserved) | ✅ STR0 + MSG0/MSG1 (CP932) | libsys4 `ain.c` section stream + version gates (v1–14.1), MSG1 de-obfuscation `-i-0x60`, MT19937(0x5D3E3) framing, AI2-zlib |
-| LiveMaker exe/LSB | `game.exe` (+`lv` trailer), `.lsb` | ✅ (VF directory entries + LNS side-cars) | ✅ (byte-identical empty; TextIns TpWord splice, .lsb re-stored raw in rebuilt exe) | ✅ TpWord text blocks (swapped-CP932 chars) | pylivemaker `archive.py`/`lmscript.py`/`command.py`/`novel.py`; TpRandom keystreams, CRC-32 checksums, LSB v103–117 command table; LM-Pro encrypted entries = typed Unsupported (port pending) |
+| LiveMaker exe/LSB | `game.exe` (+`lv` trailer), `.lsb` | ✅ (VF directory entries + LNS side-cars; LM-Pro types 2/3 decode) | ✅ (byte-identical empty; TextIns TpWord splice, patched `.lsb` re-stored raw, other stored blobs verbatim) | ✅ TpWord text blocks (swapped-CP932 chars) | pylivemaker `archive.py`/`lmscript.py`/`command.py`/`novel.py` + `scramble.py` (LM-Pro chunk shuffle, differentially verified); TpRandom keystreams, CRC-32 checksums, LSB v103–117 command table |
 
 Detection: magic-number probe first (confidence 1.0); extension fallback (≤ 0.3). Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri`.
 
@@ -92,11 +92,15 @@ every public tool ships per-game key tables as prebuilt binaries; see
 docs/roadmap-formats.md for the full decision), RealLive `.gdb` files
 (zero occurrences in rldev, RLVM and siglus_rs — no public reference
 to port; same documented-decision rationale), old-generation
-pre-ss Siglus scene files (no public reference), LiveMaker vff
-chunk-shuffled payloads (GARbro `ReshuffleStream`/`TpScramble` — port
-pending) and LiveMaker Pro encrypted archive entries (xoshiro chunk
-scramble, pylivemaker `scramble.py` — port pending). Each surfaces as a typed
+pre-ss Siglus scene files (no public reference), and the YU-RIS `.ybn`
+script string pool (undocumented opcodes). Each surfaces as a typed
 error or documented gap instead of being guessed at.
+
+Former gaps closed with the `LMScramble`/`TpScramble` port in
+`livemaker_scramble.rs` (differentially verified against pylivemaker's
+own PRNG with `tests/fixtures/scramble_vectors.json`): the vff
+chunk-shuffled payloads (flags 2/3) and the LiveMaker Pro encrypted
+archive entries (compress types 2/3).
 
 ## Workspace layout
 

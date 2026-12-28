@@ -15,12 +15,17 @@
 //! current += seed; return current` with seed `0x75D6EE39`. Names decode
 //! by XOR with successive keystream bytes; offsets are relative to the
 //! end of the header region (start of data). Payload flag `1` means raw
-//! bytes; `0`/`3` means zlib; `2` means the 8-byte-header chunk
-//! reshuffle (GARbro `ReshuffleStream` + `TpScramble`) — this adapter
-//! implements raw and zlib (flate2 already in-tree) and reports a typed
-//! Unsupported for the shuffle variant (documented, not guessed).
+//! bytes; `0`/`3` means zlib; `2`/`3` means the 8-byte-header chunk
+//! reshuffle (GARbro `ReshuffleStream`/`TpScramble` — identical to
+//! pylivemaker's `LMScramble`), ported in `livemaker_scramble` and
+//! differentially verified against pylivemaker. All three payload kinds
+//! decode; on repack, unmodified entries keep their stored bytes verbatim
+//! (flags preserved) and only translated `.txt` entries are re-stored raw
+//! (flag 1 — a payload kind the engine always accepts).
 
 use std::path::Path;
+
+use crate::livemaker_scramble::unscramble;
 
 use vnforge_core::{
     write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
@@ -32,12 +37,16 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 }
 
 fn le32(b: &[u8], off: usize) -> Result<u32> {
-    let s = b.get(off..off + 4).ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
+    let s = b
+        .get(off..off + 4)
+        .ok_or_else(|| bad(off as u64, "u32", "EOF"))?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn le64(b: &[u8], off: usize) -> Result<u64> {
-    let s = b.get(off..off + 8).ok_or_else(|| bad(off as u64, "i64", "EOF"))?;
+    let s = b
+        .get(off..off + 8)
+        .ok_or_else(|| bad(off as u64, "i64", "EOF"))?;
     Ok(i64::from_le_bytes(s.try_into().unwrap()) as u64)
 }
 
@@ -102,10 +111,7 @@ fn parse_vff(data: &[u8]) -> Result<VfArc> {
         let enc = data
             .get(pos..pos + name_len)
             .ok_or_else(|| bad(pos as u64, "name bytes", "EOF"))?;
-        let plain: Vec<u8> = enc
-            .iter()
-            .map(|&b| b ^ (rnd.next_u32() as u8))
-            .collect();
+        let plain: Vec<u8> = enc.iter().map(|&b| b ^ (rnd.next_u32() as u8)).collect();
         let (name, _, _) = encoding_rs::SHIFT_JIS.decode(&plain);
         pos += name_len;
         names.push(name.into_owned());
@@ -150,23 +156,32 @@ fn entry_bytes(data: &[u8], e: &VfEntry) -> Result<Vec<u8>> {
         .ok_or_else(|| bad(e.offset as u64, "entry slice", "out of bounds"))?;
     match e.flag {
         1 => Ok(raw.to_vec()),
-        0 | 3 => {
-            use std::io::Read;
-            let mut out = Vec::new();
-            let mut z = flate2::read::ZlibDecoder::new(raw);
-            z.read_to_end(&mut out)
-                .map_err(|_| VnforgeError::engine("livemaker", "zlib payload failed to decompress"))?;
-            Ok(out)
-        }
-        2 => Err(VnforgeError::Unsupported {
-            engine: "livemaker",
-            op: "chunk-shuffled (flag 2) payloads — GARbro ReshuffleStream variant, documented gap",
+        0 => inflate_entry(raw),
+        // GARbro order: `IsScrambled` is applied first, `IsPacked` second —
+        // flag 2 = shuffle only, flag 3 = shuffle THEN zlib.
+        2 => unscramble(raw).map_err(|reason| {
+            VnforgeError::engine("livemaker", format!("scrambled payload: {reason}"))
         }),
+        3 => {
+            let plain = unscramble(raw).map_err(|reason| {
+                VnforgeError::engine("livemaker", format!("scrambled payload: {reason}"))
+            })?;
+            inflate_entry(&plain)
+        }
         f => Err(VnforgeError::engine(
             "livemaker",
             format!("unknown payload flag {}", f),
         )),
     }
+}
+
+fn inflate_entry(raw: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(raw)
+        .read_to_end(&mut out)
+        .map_err(|_| VnforgeError::engine("livemaker", "zlib payload failed to decompress"))?;
+    Ok(out)
 }
 
 fn text_entries(data: &[u8], arc: &VfArc) -> Result<Vec<TextEntry>> {
@@ -241,17 +256,23 @@ impl EngineAdapter for LiveMakerAdapter {
             return Ok(());
         }
         let arc = parse_vff(&data)?;
-        // Rebuild: names XOR keystream, offsets XOR keystream, flags
-        // preserved (zlib payloads re-deflated; translated text raw+1).
+        // Rebuild: names XOR keystream, offsets XOR keystream. Unmodified
+        // entries keep their ORIGINAL stored blob + flag verbatim (raw,
+        // zlib, or chunk-shuffled — all equally valid for the engine);
+        // only translated `.txt` entries are re-stored raw (flag 1).
         let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(arc.entries.len());
         let mut flags: Vec<u8> = Vec::with_capacity(arc.entries.len());
         for e in &arc.entries {
-            let plain = entry_bytes(&data, e)?;
-            let mut bytes = plain.clone();
+            let stored = data
+                .get(e.offset as usize..(e.offset + e.size) as usize)
+                .ok_or_else(|| bad(e.offset as u64, "entry slice", "out of bounds"))?
+                .to_vec();
+            let mut blob = stored;
             let mut flag = e.flag;
             if e.name.ends_with(".txt") {
                 let id_prefix = format!("{}:", e.name);
                 if translations.keys().any(|k| k.starts_with(&id_prefix)) {
+                    let plain = entry_bytes(&data, e)?;
                     let (text, _, _) = encoding_rs::SHIFT_JIS.decode(&plain);
                     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
                     let mut changed = false;
@@ -263,28 +284,12 @@ impl EngineAdapter for LiveMakerAdapter {
                         }
                     }
                     if changed {
-                        bytes = TextEncoding::ShiftJis.encode(&lines.join("\n"));
+                        blob = TextEncoding::ShiftJis.encode(&lines.join("\n"));
                         flag = 1; // raw payload: valid for the engine
                     }
                 }
             }
-            if flag == 1 {
-                // raw
-            } else if flag == 0 || flag == 3 {
-                use std::io::Write;
-                let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-                enc.write_all(&bytes)
-                    .map_err(|_| VnforgeError::engine("livemaker", "zlib re-encode failed"))?;
-                bytes = enc
-                    .finish()
-                    .map_err(|_| VnforgeError::engine("livemaker", "zlib re-encode failed"))?;
-            } else {
-                return Err(VnforgeError::Unsupported {
-                    engine: "livemaker",
-                    op: "repack of shuffled (flag 2) payloads",
-                });
-            }
-            blobs.push(bytes);
+            blobs.push(blob);
             flags.push(flag);
         }
         // Emit header: names + offsets + flags, exactly as parsed.
@@ -299,7 +304,10 @@ impl EngineAdapter for LiveMakerAdapter {
             let enc: Vec<u8> = nb.iter().map(|&b| b ^ (rnd.next_u32() as u8)).collect();
             out.extend_from_slice(&enc);
         }
-        // data region begins right after flags.
+        // The offsets keystream is RESET after the names (parse does the
+        // same; GARbro `rnd.Reset()`), otherwise the directory re-encrypts
+        // with a continuation keystream and the archive won't re-parse.
+        rnd = TpRandom::new(SEED);
         let data_start = out.len() + 8 * (arc.entries.len() + 1) + arc.entries.len();
         let mut offs: Vec<u32> = Vec::with_capacity(arc.entries.len() + 1);
         let mut rel = 0u32;
@@ -338,11 +346,56 @@ mod tests {
         let rep = LiveMakerAdapter
             .unpack(&fixture("livemaker.dat"), dir.path())
             .unwrap();
-        assert_eq!(rep.files, 2);
+        assert_eq!(rep.files, 4);
         let png = std::fs::read(dir.path().join("bg01.png")).unwrap();
         assert_eq!(png, b"\x89PNG-fake-vff");
         let txt = std::fs::read(dir.path().join("ev01.txt")).unwrap();
-        assert_eq!(txt, TextEncoding::ShiftJis.encode("「ライブメーカー」テスト。"));
+        assert_eq!(
+            txt,
+            TextEncoding::ShiftJis.encode("「ライブメーカー」テスト。")
+        );
+        // flag 2: chunk-shuffled .txt decodes through the LMScramble port
+        let scram = std::fs::read(dir.path().join("scram.txt")).unwrap();
+        assert_eq!(
+            scram,
+            TextEncoding::ShiftJis.encode("スクランブルされたテキスト。\n")
+        );
+        // flag 3: shuffled + zlib
+        let mixed = std::fs::read(dir.path().join("mixed.bin")).unwrap();
+        assert_eq!(mixed.len(), 300);
+        assert_eq!(mixed[0], 3);
+        assert_eq!(mixed[42], (42usize * 7 + 3) as u8);
+    }
+
+    #[test]
+    fn repack_translated_keeps_unmodified_stored_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        // Translate a line in the scrambled .txt entry (flag 2): the entry
+        // is re-stored raw; the OTHER entries keep their stored bytes
+        // verbatim (same flag, same bytes), including the flag-2/3 ones.
+        let mut map = TranslationMap::new();
+        map.insert("scram.txt:1".into(), "テキストを翻訳しました。".into());
+        let out = dir.path().join("out.dat");
+        LiveMakerAdapter
+            .repack(&fixture("livemaker.dat"), &map, &out)
+            .unwrap();
+        let data = std::fs::read(&out).unwrap();
+        // reparsing the rebuilt archive must give the new text
+        let arc = parse_vff(&data).unwrap();
+        let e = arc.entries.iter().find(|e| e.name == "scram.txt").unwrap();
+        assert_eq!(e.flag, 1);
+        // lines()/join("\n") drops the original trailing newline (the
+        // established codebase behaviour, same as majiro et al.).
+        assert_eq!(
+            entry_bytes(&data, e).unwrap(),
+            TextEncoding::ShiftJis.encode("テキストを翻訳しました。")
+        );
+        let mixed = arc.entries.iter().find(|e| e.name == "mixed.bin").unwrap();
+        assert_eq!(mixed.flag, 3);
+        assert_eq!(
+            entry_bytes(&data, mixed).unwrap()[7],
+            (7usize * 7 + 3) as u8
+        );
     }
 
     #[test]

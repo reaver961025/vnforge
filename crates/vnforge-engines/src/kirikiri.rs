@@ -27,9 +27,7 @@ use vnforge_core::{
     UnpackReport, VnforgeError,
 };
 
-use crate::kirikiri_crypto::{
-    decrypt_entry, scheme_from_env, EntryKey,
-};
+use crate::kirikiri_crypto::{decrypt_entry, scheme_from_env, EntryKey};
 
 /// 11 bytes, per krkr2 `XP3Mark1` + `XP3Mark2`.
 const XP3_MAGIC: [u8; 11] = [
@@ -55,31 +53,46 @@ impl<'a> Cursor<'a> {
         Self { buf, pos: 0 }
     }
     fn u8(&mut self) -> Result<u8> {
-        let b = *self.buf.get(self.pos).ok_or_else(|| bad(self.pos as u64, "u8", "EOF"))?;
+        let b = *self
+            .buf
+            .get(self.pos)
+            .ok_or_else(|| bad(self.pos as u64, "u8", "EOF"))?;
         self.pos += 1;
         Ok(b)
     }
     fn u16(&mut self) -> Result<u16> {
         let p = self.pos;
-        let s = self.buf.get(p..p + 2).ok_or_else(|| bad(p as u64, "u16", "EOF"))?;
+        let s = self
+            .buf
+            .get(p..p + 2)
+            .ok_or_else(|| bad(p as u64, "u16", "EOF"))?;
         self.pos += 2;
         Ok(u16::from_le_bytes(s.try_into().unwrap()))
     }
     fn u32(&mut self) -> Result<u32> {
         let p = self.pos;
-        let s = self.buf.get(p..p + 4).ok_or_else(|| bad(p as u64, "u32", "EOF"))?;
+        let s = self
+            .buf
+            .get(p..p + 4)
+            .ok_or_else(|| bad(p as u64, "u32", "EOF"))?;
         self.pos += 4;
         Ok(u32::from_le_bytes(s.try_into().unwrap()))
     }
     fn u64(&mut self) -> Result<u64> {
         let p = self.pos;
-        let s = self.buf.get(p..p + 8).ok_or_else(|| bad(p as u64, "u64", "EOF"))?;
+        let s = self
+            .buf
+            .get(p..p + 8)
+            .ok_or_else(|| bad(p as u64, "u64", "EOF"))?;
         self.pos += 8;
         Ok(u64::from_le_bytes(s.try_into().unwrap()))
     }
     fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let p = self.pos;
-        let s = self.buf.get(p..p + n).ok_or_else(|| bad(p as u64, "bytes", "EOF"))?;
+        let s = self
+            .buf
+            .get(p..p + n)
+            .ok_or_else(|| bad(p as u64, "bytes", "EOF"))?;
         self.pos += n;
         Ok(s)
     }
@@ -177,22 +190,34 @@ fn parse_xp3(data: Vec<u8>) -> Result<Xp3Archive> {
         if extra != 0 {
             // Additional header chunk exists: index offset lives at `extra`.
             let off = extra as usize;
-            let flag2 = *data.get(off).ok_or_else(|| bad(off as u64, "0x80", "EOF"))?;
+            let flag2 = *data
+                .get(off)
+                .ok_or_else(|| bad(off as u64, "0x80", "EOF"))?;
             if flag2 != 0x80 {
                 return Err(bad(off as u64, "0x80 header flag", &format!("{flag2:#x}")));
             }
             let idx = u64::from_le_bytes(data[off + 9..off + 17].try_into().unwrap());
-            VersionBlock::Current { minor, index_offset: idx }
+            VersionBlock::Current {
+                minor,
+                index_offset: idx,
+            }
         } else {
             let idx = u64::from_le_bytes(data[0x20..0x28].try_into().unwrap());
-            VersionBlock::Current { minor, index_offset: idx }
+            VersionBlock::Current {
+                minor,
+                index_offset: idx,
+            }
         }
     } else {
         VersionBlock::Old { index_offset: v0 }
     };
     let index_offset = match_version_get(&version) as usize;
     if index_offset >= data.len() {
-        return Err(bad(index_offset as u64, "index offset within file", "out of bounds"));
+        return Err(bad(
+            index_offset as u64,
+            "index offset within file",
+            "out of bounds",
+        ));
     }
 
     // Index block(s): flag byte; zlib (1) or raw (0); 0x80 = continuation.
@@ -232,7 +257,12 @@ fn parse_xp3(data: Vec<u8>) -> Result<Xp3Archive> {
         }
         files.push(parse_file_chunk(chunk)?);
     }
-    Ok(Xp3Archive { version, index_compressed: compressed, files, data })
+    Ok(Xp3Archive {
+        version,
+        index_compressed: compressed,
+        files,
+        data,
+    })
 }
 
 fn parse_file_chunk(chunk: &[u8]) -> Result<Xp3File> {
@@ -268,14 +298,22 @@ fn parse_file_chunk(chunk: &[u8]) -> Result<Xp3File> {
                     let offset = b.u64()?;
                     let uncompressed = b.u64()?;
                     let stored = b.u64()?;
-                    f.segments.push(Segment { compressed: flags & 0x07 == 1, offset, uncompressed, stored });
+                    f.segments.push(Segment {
+                        compressed: flags & 0x07 == 1,
+                        offset,
+                        uncompressed,
+                        stored,
+                    });
                 }
             }
             _ => {} // unknown sub-chunk: skipped on read, lost on rewrite (documented)
         }
     }
     if f.segments.is_empty() {
-        return Err(VnforgeError::engine("kirikiri", format!("`{}` has no segm chunk", f.name)));
+        return Err(VnforgeError::engine(
+            "kirikiri",
+            format!("`{}` has no segm chunk", f.name),
+        ));
     }
     Ok(f)
 }
@@ -286,12 +324,13 @@ fn file_bytes(arch: &Xp3Archive, file: &Xp3File) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(file.uncompressed_size as usize);
     for seg in &file.segments {
         let start = seg.offset as usize;
-        let end = start.checked_add(seg.stored as usize).ok_or_else(|| {
-            VnforgeError::engine("kirikiri", "segment size overflow")
-        })?;
-        let stored = arch.data.get(start..end).ok_or_else(|| {
-            bad(seg.offset, "segment within file bounds", "out of bounds")
-        })?;
+        let end = start
+            .checked_add(seg.stored as usize)
+            .ok_or_else(|| VnforgeError::engine("kirikiri", "segment size overflow"))?;
+        let stored = arch
+            .data
+            .get(start..end)
+            .ok_or_else(|| bad(seg.offset, "segment within file bounds", "out of bounds"))?;
         if seg.compressed {
             out.extend_from_slice(&inflate(stored, "kirikiri")?);
         } else {
@@ -314,7 +353,10 @@ fn file_bytes(arch: &Xp3Archive, file: &Xp3File) -> Result<Vec<u8>> {
             }
             None => return Err(crate::kirikiri_crypto::missing_scheme_error()),
         };
-        let key = EntryKey { hash: file.checksum, name: file.name.clone() };
+        let key = EntryKey {
+            hash: file.checksum,
+            name: file.name.clone(),
+        };
         decrypt_entry(&scheme, &key, 0, &mut out)?;
         // CzCrypt entry filter: some Cx-family games wrap the decrypted
         // stream in a cZ container (AES-CBC + zlib). GARbro applies this
@@ -427,8 +469,7 @@ impl EngineAdapter for KirikiriAdapter {
     fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arch = parse_xp3(data)?;
-        std::fs::create_dir_all(output_dir)
-            .map_err(|e| VnforgeError::io(output_dir, e))?;
+        std::fs::create_dir_all(output_dir).map_err(|e| VnforgeError::io(output_dir, e))?;
         // akaibu-style parallel extraction (rayon `par_iter` over entries).
         let results: Vec<Result<(String, u64, usize)>> = arch
             .files
@@ -503,7 +544,10 @@ impl EngineAdapter for KirikiriAdapter {
             let f = &arch.files[idx];
             let name = f.name.clone();
             let translatable = name.to_lowercase().ends_with(".ks");
-            let touched = translatable && translations.keys().any(|k| k.starts_with(&format!("{name}:")));
+            let touched = translatable
+                && translations
+                    .keys()
+                    .any(|k| k.starts_with(&format!("{name}:")));
             if touched {
                 let raw = file_bytes(&arch, &arch.files[idx])?;
                 let (new_bytes, replaced) = patch_ks(&raw, translations, &f.name);
@@ -512,7 +556,9 @@ impl EngineAdapter for KirikiriAdapter {
                     for seg in f.segments.iter_mut() {
                         let start = seg.offset as usize;
                         let end = start + seg.stored as usize;
-                        let stored = raw_src.get(start..end).ok_or_else(|| bad(seg.offset, "segment within file bounds", "out of bounds"))?;
+                        let stored = raw_src.get(start..end).ok_or_else(|| {
+                            bad(seg.offset, "segment within file bounds", "out of bounds")
+                        })?;
                         let new_offset = header_len as u64 + body.len() as u64;
                         body.extend_from_slice(stored);
                         seg.offset = new_offset;
@@ -531,14 +577,12 @@ impl EngineAdapter for KirikiriAdapter {
                                 format!("unknown XP3 crypt scheme `{scheme}`"),
                             ));
                         }
-                        let key = EntryKey { hash: f.checksum, name: f.name.clone() };
+                        let key = EntryKey {
+                            hash: f.checksum,
+                            name: f.name.clone(),
+                        };
                         let mut enc = new_bytes.clone();
-                        crate::kirikiri_crypto::encrypt_entry(
-                            &scheme,
-                            &key,
-                            0,
-                            &mut enc,
-                        )?;
+                        crate::kirikiri_crypto::encrypt_entry(&scheme, &key, 0, &mut enc)?;
                         enc
                     } else {
                         new_bytes.clone()
@@ -611,13 +655,17 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> std::path::PathBuf {
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name)
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
     }
 
     #[test]
     fn parse_and_unpack() {
         let dir = tempfile::tempdir().unwrap();
-        let rep = KirikiriAdapter.unpack(&fixture("kirikiri.xp3"), dir.path()).unwrap();
+        let rep = KirikiriAdapter
+            .unpack(&fixture("kirikiri.xp3"), dir.path())
+            .unwrap();
         assert_eq!(rep.files, 3);
         let raw = std::fs::read(dir.path().join("first.ks")).unwrap();
         // Shift-JIS on disk; decode in the test (files stay byte-faithful).
@@ -629,7 +677,9 @@ mod tests {
     #[test]
     fn old_version_header_supported() {
         let dir = tempfile::tempdir().unwrap();
-        let rep = KirikiriAdapter.unpack(&fixture("kirikiri_old.xp3"), dir.path()).unwrap();
+        let rep = KirikiriAdapter
+            .unpack(&fixture("kirikiri_old.xp3"), dir.path())
+            .unwrap();
         assert_eq!(rep.files, 3);
     }
 
@@ -652,9 +702,13 @@ mod tests {
         map.insert("first.ks:2".into(), "Hola mundo[voice vo001]".into());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.xp3");
-        KirikiriAdapter.repack(&fixture("kirikiri.xp3"), &map, &out).unwrap();
+        KirikiriAdapter
+            .repack(&fixture("kirikiri.xp3"), &map, &out)
+            .unwrap();
         // Reload through our own parser: same structure, translated text.
-        let rep = KirikiriAdapter.unpack(&out, &dir.path().join("u2")).unwrap();
+        let rep = KirikiriAdapter
+            .unpack(&out, &dir.path().join("u2"))
+            .unwrap();
         assert_eq!(rep.files, 3);
         let raw = std::fs::read(dir.path().join("u2/first.ks")).unwrap();
         let (ks, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
@@ -666,7 +720,9 @@ mod tests {
 
     #[test]
     fn extract_text_finds_dialogue() {
-        let entries = KirikiriAdapter.extract_text(&fixture("kirikiri.xp3")).unwrap();
+        let entries = KirikiriAdapter
+            .extract_text(&fixture("kirikiri.xp3"))
+            .unwrap();
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert!(ids.contains(&"first.ks:2"));
         assert!(ids.contains(&"first.ks:4"));
@@ -679,7 +735,10 @@ mod tests {
         let p = dir.path().join("bad.xp3");
         std::fs::write(&p, [0u8; 64]).unwrap();
         let err = KirikiriAdapter.unpack(&p, dir.path()).unwrap_err();
-        assert!(err.to_string().contains("offset 0"), "error should name the offset: {err}");
+        assert!(
+            err.to_string().contains("offset 0"),
+            "error should name the offset: {err}"
+        );
     }
 
     // ----- protected entries (GARbro ICrypt port) -----
@@ -691,7 +750,10 @@ mod tests {
         // 1. missing scheme → typed Engine error naming the env var.
         std::env::remove_var("VNFORGE_KIRIKIRI_CRYPT");
         let err = KirikiriAdapter
-            .unpack(&fixture("kirikiri_protected.xp3"), tempfile::tempdir().unwrap().path())
+            .unpack(
+                &fixture("kirikiri_protected.xp3"),
+                tempfile::tempdir().unwrap().path(),
+            )
             .unwrap_err();
         match &err {
             VnforgeError::Engine { engine, message } => {
@@ -703,7 +765,10 @@ mod tests {
         // 2. unknown scheme name → typed Engine error.
         std::env::set_var("VNFORGE_KIRIKIRI_CRYPT", "not-a-scheme");
         let err = KirikiriAdapter
-            .unpack(&fixture("kirikiri_protected.xp3"), tempfile::tempdir().unwrap().path())
+            .unpack(
+                &fixture("kirikiri_protected.xp3"),
+                tempfile::tempdir().unwrap().path(),
+            )
             .unwrap_err();
         assert!(matches!(err, VnforgeError::Engine { .. }), "got {err:?}");
         // 3. correct scheme → decrypts and unpacks.
@@ -718,11 +783,15 @@ mod tests {
         assert!(ks.contains("こんにちは"), "decrypted script text: {ks:?}");
         assert!(std::fs::read(dir.path().join("data/bg.png")).unwrap().len() == 128);
         // 4. extract_text with the scheme set.
-        let entries = KirikiriAdapter.extract_text(&fixture("kirikiri_protected.xp3")).unwrap();
+        let entries = KirikiriAdapter
+            .extract_text(&fixture("kirikiri_protected.xp3"))
+            .unwrap();
         assert!(entries.iter().any(|e| e.id == "first.ks:2"));
         // 5. plain fixtures are unaffected by the env var.
         let dir2 = tempfile::tempdir().unwrap();
-        let rep2 = KirikiriAdapter.unpack(&fixture("kirikiri.xp3"), dir2.path()).unwrap();
+        let rep2 = KirikiriAdapter
+            .unpack(&fixture("kirikiri.xp3"), dir2.path())
+            .unwrap();
         assert_eq!(rep2.files, 3);
         std::env::remove_var("VNFORGE_KIRIKIRI_CRYPT");
     }

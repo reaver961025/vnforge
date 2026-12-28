@@ -19,34 +19,30 @@ pub struct Registry {
 impl Registry {
     /// Empty registry; the engines crate builds the real one.
     pub fn empty() -> Self {
-        Self { engines: Vec::new() }
+        Self {
+            engines: Vec::new(),
+        }
     }
 
     /// Probe every engine, return the best detection. Ties error out with
     /// the candidate list; no match is `UnknownFormat`.
     pub fn detect(&self, path: &Path) -> Result<Detection> {
-        let hits: Vec<Detection> = self
-            .engines
-            .iter()
-            .filter_map(|a| a.probe(path))
-            .collect();
+        let hits: Vec<Detection> = self.engines.iter().filter_map(|a| a.probe(path)).collect();
         let Some(best) = hits.iter().max_by(|a, b| {
             a.confidence
                 .partial_cmp(&b.confidence)
                 .unwrap_or(std::cmp::Ordering::Equal)
         }) else {
-            return Err(VnforgeError::UnknownFormat { path: path.to_path_buf() });
+            return Err(VnforgeError::UnknownFormat {
+                path: path.to_path_buf(),
+            });
         };
         let tied: Vec<&Detection> = hits
             .iter()
             .filter(|d| (d.confidence - best.confidence).abs() < f32::EPSILON)
             .collect();
         if tied.len() > 1 {
-            let candidates = tied
-                .iter()
-                .map(|d| d.engine)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let candidates = tied.iter().map(|d| d.engine).collect::<Vec<_>>().join(", ");
             return Err(VnforgeError::AmbiguousDetection { candidates });
         }
         Ok(best.clone())
@@ -72,9 +68,10 @@ impl Registry {
             });
         }
         let det = self.detect(path)?;
-        self.adapter(det.engine).ok_or_else(|| VnforgeError::UnknownFormat {
-            path: path.to_path_buf(),
-        })
+        self.adapter(det.engine)
+            .ok_or_else(|| VnforgeError::UnknownFormat {
+                path: path.to_path_buf(),
+            })
     }
 }
 
@@ -95,7 +92,9 @@ impl RegistryBuilder {
     }
 
     pub fn build(self) -> Registry {
-        Registry { engines: self.engines }
+        Registry {
+            engines: self.engines,
+        }
     }
 }
 
@@ -103,7 +102,6 @@ impl RegistryBuilder {
 mod tests {
     use super::*;
     use crate::{EngineId, TextEntry, TranslationMap, UnpackReport};
-
 
     struct StubEngine(&'static str, f32);
     impl EngineAdapter for StubEngine {

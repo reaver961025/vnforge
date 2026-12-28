@@ -22,11 +22,19 @@ pub struct Detection {
 
 impl Detection {
     pub fn certain(engine: EngineId, evidence: Vec<String>) -> Self {
-        Self { engine, confidence: 1.0, evidence }
+        Self {
+            engine,
+            confidence: 1.0,
+            evidence,
+        }
     }
 
     pub fn heuristic(engine: EngineId, confidence: f32, evidence: Vec<String>) -> Self {
-        Self { engine, confidence: confidence.clamp(0.0, 0.5), evidence }
+        Self {
+            engine,
+            confidence: confidence.clamp(0.0, 0.5),
+            evidence,
+        }
     }
 }
 
