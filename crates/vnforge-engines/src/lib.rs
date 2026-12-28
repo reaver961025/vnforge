@@ -53,6 +53,8 @@ pub mod ain;
 pub mod alk;
 #[cfg(feature = "bgi")]
 pub mod bgi;
+#[cfg(feature = "csystem")]
+pub mod csystem;
 #[cfg(feature = "edoire")]
 pub mod edoire;
 #[cfg(feature = "eushully")]
@@ -72,6 +74,9 @@ pub mod lsb;
 pub mod malie;
 #[cfg(feature = "reallive")]
 pub mod reallive;
+#[cfg(feature = "csystem")]
+#[path = "shsystem.rs"]
+pub(crate) mod shsystem;
 #[cfg(feature = "siglus")]
 pub mod siglus;
 

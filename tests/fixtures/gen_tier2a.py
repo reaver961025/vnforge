@@ -46,5 +46,164 @@ def build_edoire():
         f.write(bytes(out))
     print("edoire.arc", len(out), "bytes")
 
+
+
+# ---------------------------------------------------------------- C,system
+# CSystemTools (arcusmaximus, MIT): Arc01.dat index (BCD sizes + Okumura
+# LZSS LSB-first), Arc04.dat content. Entries: version, id, sizes, offset,
+# type, subtype, -1, [content index when version > 0x16].
+def csys_lzss_pack(data):
+    """Greedy compressor matching LzssStream.cs (LSB-first flags, N=4096,
+    FILL=0, F=18, THRESHOLD=2 -> count = nibble + 3, absolute ring pos)."""
+    N, F, TH = 0x1000, 18, 2
+    frame = bytearray(N)
+    r = N - F
+    out = bytearray()
+    i = 0
+    flags = 0
+    flag_count = 0
+    flag_pos = len(out)
+    out.append(0)
+    while i < len(data):
+        best_len = 0
+        best_pos = 0
+        if i + TH + 1 <= len(data):
+            max_len = min(F - 1, len(data) - i)
+            # Search ring positions whose span never touches the write
+            # head r (crossing r reads bytes the copy itself writes —
+            # the classic LZSS self-overlap trap).
+            for start in range(N):
+                if start == r:
+                    continue
+                # span limit: distance forward from start until r
+                dist = (r - start) % N
+                if dist == 0:
+                    continue
+                limit = min(max_len, dist, F - 1)
+                l = 0
+                while l < limit and frame[(start + l) & (N - 1)] == data[i + l]:
+                    l += 1
+                if l > best_len + TH:
+                    best_len = l - TH - 1
+                    best_pos = start
+        if best_len > 0:
+            nibble = best_len if best_len < 15 else 15
+            flags |= 0 << flag_count
+            flag_count += 1
+            out.append(best_pos & 0xFF)
+            out.append(((best_pos >> 8) << 4) | (nibble & 0x0F))
+            for k in range(nibble + TH + 1):
+                if i >= len(data):
+                    break
+                frame[r] = data[i]
+                i += 1
+                r = (r + 1) & (N - 1)
+        else:
+            flags |= 1 << flag_count
+            flag_count += 1
+            out.append(data[i])
+            frame[r] = data[i]
+            i += 1
+            r = (r + 1) & (N - 1)
+        if flag_count == 8:
+            out[flag_pos] = flags & 0xFF
+            flag_count = 0
+            flags = 0
+            flag_pos = len(out)
+            out.append(0)
+    if flag_count > 0:
+        out[flag_pos] = flags & 0xFF
+    else:
+        out.pop()
+    return bytes(out)
+
+def csys_bcd_write(value):
+    v = max(0, value)
+    digits = [0] * 8
+    for i in range(7, -1, -1):
+        rem = v % 10
+        digits[i] = (rem ^ 0x7F) if rem else 0xFF
+        v //= 10
+    return bytes(digits)
+
+def csys_shs_script(strings):
+    """SHSysSC script (VNTranslationTools ShSystemDisassembler.cs):
+    header + one script-call 0x33 (literal id, 5-arg list whose arg 4 is a
+    string literal) per string."""
+    import struct as st
+    body = bytearray()
+    # opcode 0x03 script call: literal expression 0x33 then a list
+    body.append(0x03)
+    # literal expression: tag (op 0, idx 13 = u8 literal), value 0x33, 0xFF
+    body.append((0 << 4) | 13)
+    body.append(0x33)
+    body.append(0xFF)
+    # list of 5 values, arg 4 = string literal (type 1), then terminator 0
+    body.append(2)   # expression (type 2)
+    body.append(0xFF)
+    body.append(2)
+    body.append(0xFF)
+    body.append(2)
+    body.append(0xFF)
+    body.append(2)
+    body.append(0xFF)
+    body.append(1)   # string literal
+    for ch in strings.encode("shift-jis"):
+        body.append(ch)
+    body.append(0)   # NUL terminator
+    body.append(0)   # list terminator
+    # opcode 0xFF (no operands) as a final instruction
+    body.append(0xFF)
+    size = 8 + 3 + 1 + 4 + len(body)
+    out = bytearray(b"SHSysSC\x00")
+    out.append((size >> 16) & 0xFF)
+    out.append((size >> 8) & 0xFF)
+    out.append(size & 0xFF)
+    out.append(0)        # hasSourceInfo = 0
+    out += b"\x00" * 4  # reserved
+    out += body
+    assert len(out) == size, (len(out), size)
+    return bytes(out)
+
+def build_csystem():
+    # SHSysSC strings carry the two-byte \\n escape (the engine's line
+    # break inside a z-string, per VNTranslationTools).
+    a0 = csys_shs_script("主人公\\nこれはテストメッセージです。")
+    a0b = csys_shs_script("タイトル\\n二つ目のメッセージ。")
+    raw2 = b"raw-payload-2\x00tail"
+    text3 = "compressed-text\x00セカンドのテキスト、圧縮されました。".encode("shift-jis")
+    # type e0 -> LZSS-compressed payload
+    comp3 = csys_lzss_pack(text3)
+    entries = [
+        # (id, type, subtype, payload, compressed_type)
+        (1, ord('a'), ord('0'), a0, False),
+        (2, ord('e'), ord('0'), raw2, True),
+        (3, ord('c'), ord('0'), text3, True),
+        (4, ord('a'), ord('0'), a0b, False),
+    ]
+    version = 23  # > 0x16: entry has the content-archive-index byte
+    # content file layout
+    content = bytearray()
+    records = []
+    for id_, kind, sub, payload, comp in entries:
+        stored = csys_lzss_pack(payload) if comp else payload
+        offset = len(content)
+        content += stored
+        rec = struct.pack("<iiiii", version, id_, len(payload), len(stored), offset)
+        rec += bytes([kind, sub])
+        rec += struct.pack("<i", -1)
+        rec += bytes([0])  # content archive index 0
+        records.append(rec)
+    raw_index = b"".join(records)
+    comp_index = csys_lzss_pack(raw_index)
+    index = csys_bcd_write(len(raw_index)) + csys_bcd_write(len(comp_index)) + comp_index
+    with open(os.path.join(OUT, "Arc01.dat"), "wb") as f:
+        f.write(index)
+    with open(os.path.join(OUT, "Arc04.dat"), "wb") as f:
+        f.write(bytes(content))
+    print("Arc01.dat", len(index), "bytes; Arc04.dat", len(content), "bytes")
+
+
 if __name__ == "__main__":
     build_edoire()
+    build_csystem()
