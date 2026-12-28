@@ -83,6 +83,8 @@ pub mod reallive;
 pub(crate) mod shsystem;
 #[cfg(feature = "siglus")]
 pub mod siglus;
+#[cfg(feature = "wildbug")]
+pub mod wildbug;
 
 use std::sync::Arc;
 

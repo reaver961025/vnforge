@@ -350,8 +350,155 @@ def build_ail():
         f.write(out)
     print("ail.dat", len(out), "bytes")
 
+
+# ---------------------------------------------------------------- WildBug
+# crskycode/WildBugTools Arc.cs (ARCFORM4) + Script.cs (WBUG_SCN v2.0).
+def sjis_bytes(s):
+    return s.encode("shift-jis", errors="replace")
+
+def wb_hash(text):
+    h = 0
+    for b in sjis_bytes(text):
+        h = (h + b) & 0xFF
+    return h
+
+def wb_scn_script(strings):
+    """WBUG_SCN v2.0: header at 0x10, labels, commands (36 bytes each) with
+    packed args, constant strings. One command with one string-ref arg."""
+    header_size = 0x10 + 48
+    # constant strings region (4-aligned entries)
+    str_region = bytearray()
+    str_offsets = []
+    for s in strings:
+        str_offsets.append(len(str_region))
+        str_region += sjis_bytes(s) + b"\x00"
+        while len(str_region) & 3:
+            str_region.append(0)
+    # commands: one command referencing string[0] (arg code 0x20 = string
+    # ref with 2-byte value? code&0xF selects width; 0x25 = string ref +
+    # 2-byte value)
+    cmd_list = bytearray()
+    arg_region = bytearray()
+    # ArgPosition is relative to the command-list START and the command
+    # records precede the args (the reference seeks CommandListPosition +
+    # ArgPosition for the argument stream).
+    for off in str_offsets:
+        arg_pos = len(str_offsets) * 16 + len(arg_region)
+        cmd = struct.pack("<iiBBHi", 0x100, arg_pos, 1, 0, 1, -1)
+        cmd_list += cmd
+        # arg: code 0x25 (high nibble 2 = string ref, low nibble 5 = u16)
+        arg_region += bytes([0x25])
+        arg_region += struct.pack("<H", off)
+    label_region = b""
+    header = bytearray(b"WBUG_SCN v2.0")
+    header += b"\x00" * 3  # pad the 13-byte signature to 0x10
+    flags = 0
+    entry_point = 0
+    cmd_pos = header_size
+    cmd_len = len(cmd_list) + len(arg_region)  # commands + args
+    str_pos = cmd_pos + len(cmd_list) + len(arg_region)
+    str_len = len(str_region)
+    label_pos = 0
+    label_len = 0
+    src_pos = 0
+    src_len = 0
+    cmd_count = len(str_offsets)
+    features = 0
+    header += struct.pack("<iiiiiiiiiiii",
+                          flags, entry_point,
+                          cmd_pos, cmd_len,
+                          str_pos, str_len,
+                          label_pos, label_len,
+                          src_pos, src_len,
+                          cmd_count, features)
+    # The string region must start 4-aligned inside the script (the
+    # reference AlignPosition(4) works on the script stream).
+    while (header_size + len(cmd_list) + len(arg_region)) & 3:
+        arg_region.append(0)
+    str_pos = header_size + len(cmd_list) + len(arg_region)
+    # rebuild the header with the corrected str_pos
+    header = bytearray(b"WBUG_SCN v2.0")
+    header += b"\x00" * 3  # pad the 13-byte signature to 0x10
+    header += struct.pack("<iiiiiiiiiiii",
+                          flags, entry_point,
+                          cmd_pos, cmd_len,
+                          str_pos, str_len,
+                          label_pos, label_len,
+                          src_pos, src_len,
+                          cmd_count, features)
+    out = bytes(header) + bytes(cmd_list) + bytes(arg_region) + bytes(str_region)
+    return out
+
+def build_wildbug():
+    strings = ["ワイルドバグのテキスト。", "二行目のメッセージ。"]
+    scn = wb_scn_script(strings)
+    entries = [
+        ("bg.png", "\\", b"\x89PNG-wbp"),
+        ("scenario.scn", "\\data\\", scn),
+        ("voice.wav", "\\data\\", b"\x00" * 12),
+    ]
+    # Create discipline: entries ordered by hash then name; dirs unique
+    # paths ordered by hash then path.
+    items = sorted(entries, key=lambda e: (wb_hash(e[0]), e[0]))
+    dir_paths = sorted({e[1] for e in entries}, key=lambda d: (wb_hash(d), d))
+    dir_ids = {p: i for i, p in enumerate(dir_paths)}
+    out = bytearray(b"ARCFORM4")
+    out += struct.pack("<Q", 0x1A204755425720) + struct.pack("<I", 0)
+    out += struct.pack("<iiiii", len(entries), 0, 0, 0, 0)  # 0x10..0x24
+    out += struct.pack("<256i", *([0] * 256))
+    out += struct.pack("<256i", *([0] * 256))
+    dir_pos_table = [0] * 256
+    entry_pos_table = [0] * 256
+    index_pos = len(out)
+    for path in dir_paths:
+        h = wb_hash(path)
+        if dir_pos_table[h] == 0:
+            dir_pos_table[h] = len(out)
+        pb = sjis_bytes(path)
+        out += bytes([h, len(pb)]) + struct.pack("<H", dir_ids[path]) + pb + b"\x00"
+        while len(out) & 3:
+            out.append(0)
+    out += b"\x00\x00" + b"\x00\x00"  # dir terminator + pad
+    record_positions = []
+    data_positions = []
+    for name, dirpath, blob in items:
+        h = wb_hash(name)
+        if entry_pos_table[h] == 0:
+            entry_pos_table[h] = len(out)
+        record_positions.append(len(out))
+        nb = sjis_bytes(name)
+        out += bytes([h, len(nb)]) + struct.pack("<H", dir_ids[dirpath])
+        out += struct.pack("<i", 0) + struct.pack("<i", 0) + struct.pack("<q", 0)
+        out += nb + b"\x00"
+        while len(out) & 3:
+            out.append(0)
+    out += b"\x00\x00" + b"\x00" * 16 + b"\x00\x00"  # entry terminator + pad
+    while len(out) & 3:
+        out.append(0)
+    index_length = len(out) - index_pos
+    data_pos = len(out)
+    for (name, dirpath, blob) in items:
+        data_positions.append(len(out))
+        out += blob
+        while len(out) & 3:
+            out.append(0)
+    for (name, dirpath, blob), rec, dpos in zip(items, record_positions, data_positions):
+        struct.pack_into("<i", out, rec + 4, dpos)
+        struct.pack_into("<i", out, rec + 8, len(blob))
+        struct.pack_into("<q", out, rec + 12, 0x1D00000000000)  # some filetime
+    out[0x24:0x24 + 0x400] = struct.pack("<256i", *dir_pos_table)
+    out[0x24 + 0x400:0x24 + 0x800] = struct.pack("<256i", *entry_pos_table)
+    struct.pack_into("<i", out, 0x10, len(entries))
+    struct.pack_into("<i", out, 0x14, index_pos)
+    struct.pack_into("<i", out, 0x18, index_length)
+    struct.pack_into("<i", out, 0x1C, data_pos)
+    with open(os.path.join(OUT, "wildbug.wbp"), "wb") as f:
+        f.write(bytes(out))
+    print("wildbug.wbp", len(out), "bytes")
+
 if __name__ == "__main__":
     build_edoire()
     build_csystem()
     build_eagls()
     build_ail()
+    build_wildbug()
