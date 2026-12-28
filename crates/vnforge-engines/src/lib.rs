@@ -129,6 +129,30 @@ pub mod kaguya;
 pub mod whale;
 #[cfg(feature = "tactics")]
 pub mod tactics;
+#[cfg(feature = "tanuki")]
+pub mod tanuki;
+#[cfg(feature = "marble")]
+pub mod marble;
+#[cfg(feature = "pjadv")]
+pub mod pjadv;
+#[cfg(feature = "fvp")]
+pub mod fvp;
+#[cfg(feature = "valkyria")]
+pub mod valkyria;
+#[cfg(feature = "ddsystem")]
+pub mod ddsystem;
+#[cfg(feature = "familyadv")]
+pub mod familyadv;
+#[cfg(feature = "debonosu")]
+pub mod debonosu;
+#[cfg(feature = "nexas")]
+pub mod nexas;
+#[cfg(feature = "famouswriter")]
+pub mod famouswriter;
+#[cfg(feature = "abogado")]
+pub mod abogado;
+#[cfg(feature = "ikura")]
+pub mod ikura;
 
 use std::sync::Arc;
 
@@ -293,6 +317,54 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "tactics")]
     {
         builder = builder.register(Arc::new(tactics::TacticsAdapter));
+    }
+    #[cfg(feature = "tanuki")]
+    {
+        builder = builder.register(Arc::new(tanuki::TanukiAdapter));
+    }
+    #[cfg(feature = "marble")]
+    {
+        builder = builder.register(Arc::new(marble::MarbleAdapter));
+    }
+    #[cfg(feature = "pjadv")]
+    {
+        builder = builder.register(Arc::new(pjadv::PjadvAdapter));
+    }
+    #[cfg(feature = "fvp")]
+    {
+        builder = builder.register(Arc::new(fvp::FvpAdapter));
+    }
+    #[cfg(feature = "valkyria")]
+    {
+        builder = builder.register(Arc::new(valkyria::ValkyriaAdapter));
+    }
+    #[cfg(feature = "ddsystem")]
+    {
+        builder = builder.register(Arc::new(ddsystem::DdSystemAdapter));
+    }
+    #[cfg(feature = "familyadv")]
+    {
+        builder = builder.register(Arc::new(familyadv::FamilyAdvAdapter));
+    }
+    #[cfg(feature = "debonosu")]
+    {
+        builder = builder.register(Arc::new(debonosu::DebonosuAdapter));
+    }
+    #[cfg(feature = "nexas")]
+    {
+        builder = builder.register(Arc::new(nexas::NexasAdapter));
+    }
+    #[cfg(feature = "famouswriter")]
+    {
+        builder = builder.register(Arc::new(famouswriter::FamousWriterAdapter));
+    }
+    #[cfg(feature = "abogado")]
+    {
+        builder = builder.register(Arc::new(abogado::AbogadoAdapter));
+    }
+    #[cfg(feature = "ikura")]
+    {
+        builder = builder.register(Arc::new(ikura::IkuraAdapter));
     }
     builder.build()
 }
