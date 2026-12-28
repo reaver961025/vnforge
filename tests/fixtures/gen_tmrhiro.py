@@ -17,8 +17,28 @@ def u32(v): return struct.pack("<I", v)
 
 def build():
     # ---- payloads crafted for PACkager's extension sniffer
-    srp = b"\x01\x02" + "scenario-bytes-free-content".encode("ascii")
-    srp += b"\x00" * (0x10 - len(srp) % 0x10)
+    # SRP per VNTranslationTools TmrHiroAdvSystemCodeScript.cs: i32 count,
+    # instructions = [i16 len-2][i32 opcode][payload]; message opcode
+    # 0x00150050 ("name,message" with \\n escapes), select 0x00140010
+    # with 3 param bytes before ` dchoice,label` groups. The PACkager
+    # sniffer wants the trailer i16s 0x10, 3 — appended after the last
+    # instruction (the walk ignores trailing bytes).
+    def instr(opcode, payload):
+        return struct.pack("<hi", 4 + len(payload), opcode) + payload
+
+    sjis = lambda t: t.encode("shift-jis")
+    msg1 = sjis("橘\u3000伊織") + b"," + sjis("静かな昼下がり、\\n窓辺に座っていた。")
+    msg2 = sjis("放課後の廊下に、足音だけが響く。")
+    # select grammar: ` dchoice,label` with \w+ labels (VNTT regex)
+    sel = b"\x01\x02\x03" + b" d" + sjis("日向へ行く,") + b"ev_day" + b" d" + sjis("戻る,") + b"ev_back"
+    msg3 = sjis("終業のチャイムが鳴り響いた。")
+
+    srp = bytearray()
+    srp += struct.pack("<i", 4)
+    srp += instr(0x00150050, msg1)
+    srp += instr(0x00150050, msg2)
+    srp += instr(0x00140010, sel)
+    srp += instr(0x00150050, msg3)
     srp += struct.pack("<HH", 0x10, 3)  # srp trailer: i16 0x10 then i16 3
 
     # GRD per the PACkager sniffer: version 1, channel byte 0xA1, bpp 24 at

@@ -68,12 +68,50 @@ def lzw_compress(data):
     return bytes(out)
 
 
+def escr(strings, vm=b"\x01\x02\xffVM-bytes-free-content\x00"):
+    """ESCR1_00 per EscudeEditor BinScript.cs: sig, u32 count, u32 offsets
+    (strings-region-relative), u32 vm_len + vm, u32 unk, NUL-terminated
+    half-width-kana strings."""
+    out = bytearray(b"ESCR1_00" + u32(len(strings)))
+    offset = 0
+    raws = []
+    for t in strings:
+        b = t.encode("shift-jis")
+        raws.append(b)
+    for b in raws:
+        out += u32(offset)
+        offset += len(b) + 1
+    out += u32(len(vm)) + vm
+    out += u32(0x11223344)
+    for b in raws:
+        out += b + b"\x00"
+    return bytes(out)
+
+
+def to_halfwidth(text):
+    half = "!?\uf8f0\uff61\uff62\uff63\uff64\uff65\uff66\uff67\uff68\uff69\uff6a\uff6b\uff6c\uff6d\uff6e\uff6f\uff70\uff71\uff72\uff73\uff74\uff75\uff76\uff77\uff78\uff79\uff7a\uff7b\uff7c\uff7d\uff7e\uff7f\uff80\uff81\uff82\uff83\uff84\uff85\uff86\uff87\uff88\uff89\uff8a\uff8b\uff8c\uff8d\uff8e\uff8f\uff90\uff91\uff92\uff93\uff94\uff95\uff96\uff97\uff98\uff99\uff9a\uff9b\uff9c\uff9d\uff9e\uff9f"
+    full = "！？　。「」、…をぁぃぅぇぉゃゅょっーあいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわん\u3099\u309a"
+    table = str.maketrans(full, half)
+    return text.translate(table)
+
+
 def build():
-    script = "ACP-decoded script: 夜の校舎で少女は静かに歩いていた。".encode("shift-jis")
-    acp = b"acp\x00" + struct.pack(">I", len(script)) + lzw_compress(script)
+    # half-width kana strings (the engine's storage form)
+    ev01_strings = [
+        to_halfwidth("夜の校舎で、少女は静かに歩いていた。"),
+        to_halfwidth("「ここはどこ？」と彼女は呟いた。"),
+        to_halfwidth("SYSTEM:SKIP"),
+    ]
+    ev01 = escr(ev01_strings)
+    # a second script stored ACP-compressed (scripts are the compressed
+    # class of files per Bincude's README)
+    sys_strings = [to_halfwidth("セーブしますか？"), to_halfwidth("はい")]
+    ev02 = escr(sys_strings, vm=b"\x03VM2\x00\x01")
+    acp = b"acp\x00" + struct.pack(">I", len(ev02)) + lzw_compress(ev02)
 
     entries = [
-        ("script/ev01.s", acp),
+        ("script/ev01.s", ev01),
+        ("script/ev02.s", acp),
         ("data/bg01.png", b"\x89PNGraw-bytes-here" + bytes(range(24))),
         ("readme.txt", b"free-content fixture\r\n" * 3),
     ]

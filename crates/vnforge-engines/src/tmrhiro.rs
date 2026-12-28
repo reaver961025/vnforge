@@ -247,6 +247,275 @@ fn output_name(e: &PacEntry, data: &[u8], pac: &TmrPac) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// SRP script layer (TmrHiroAdvSystemCodeScript.cs port)
+
+/// Extract TextEntries from one `.srp` payload.
+fn push_srp_entries(out: &mut Vec<TextEntry>, file: &str, blob: &[u8]) -> Result<()> {
+    let instrs = parse_srp(blob)?;
+    for (idx, ins) in instrs.iter().enumerate() {
+        if ins.kind == SrpKind::Other {
+            continue;
+        }
+        let (start, end) = srp_text_range(ins);
+        let text = vnforge_core::TextEncoding::ShiftJis.decode(&blob[start..end]);
+        match ins.kind {
+            SrpKind::Message => {
+                // `name,message` (with \\n escapes) or a bare message
+                let (name, msg) = match text.split_once(',') {
+                    Some((n, m)) if !m.is_empty() => (Some(n), m),
+                    _ => (None, text.as_str()),
+                };
+                if let Some(n) = name.filter(|n| !n.is_empty()) {
+                    out.push(TextEntry {
+                        id: format!("{file}:{idx}:nm"),
+                        source: n.replace("\\n", "\n"),
+                        context: Some(format!("instruction {idx} (speaker name)")),
+                        encoding: vnforge_core::TextEncoding::ShiftJis,
+                    });
+                }
+                if !msg.is_empty() {
+                    out.push(TextEntry {
+                        id: format!("{file}:{idx}:tx"),
+                        source: msg.replace("\\n", "\n"),
+                        context: Some(format!("instruction {idx} (message)")),
+                        encoding: vnforge_core::TextEncoding::ShiftJis,
+                    });
+                }
+            }
+            SrpKind::Select => {
+                for (k, (choice, label)) in srp_select_groups(&text).into_iter().enumerate() {
+                    if choice.is_empty() {
+                        continue;
+                    }
+                    out.push(TextEntry {
+                        id: format!("{file}:{idx}:c{k}"),
+                        source: choice,
+                        context: Some(format!("instruction {idx} (choice -> {label})")),
+                        encoding: vnforge_core::TextEncoding::ShiftJis,
+                    });
+                }
+            }
+            SrpKind::Other => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+
+const SRP_MSG_OPCODE: u32 = 0x0015_0050;
+const SRP_SELECT_OPCODE: u32 = 0x0014_0010;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SrpKind {
+    Message,
+    Select,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct SrpInstruction {
+    off: usize,
+    len: usize,
+    kind: SrpKind,
+}
+
+/// Parse an `.srp` script into its instruction walk.
+fn parse_srp(data: &[u8]) -> Result<Vec<SrpInstruction>> {
+    if data.len() < 4 {
+        return Err(bad(0, "SRP header", "short file"));
+    }
+    let count = le32(data, 0)? as usize;
+    if !(1..=1_000_000).contains(&count) {
+        return Err(bad(0, "sane instruction count", count.to_string()));
+    }
+    let mut instrs = Vec::new();
+    let mut pos = 4usize;
+    for i in 0..count {
+        let at = pos;
+        if pos + 6 > data.len() {
+            return Err(bad(pos as u64, "instruction within file", "overrun"));
+        }
+        let len_minus_2 = i16::from_le_bytes(
+            data[pos..pos + 2]
+                .try_into()
+                .map_err(|_| bad(pos as u64, "i16", "EOF"))?,
+        ) as usize;
+        let len = len_minus_2 + 2;
+        if len < 6 || pos + len > data.len() {
+            return Err(bad(
+                at as u64,
+                "instruction length >= 6 and within file",
+                len.to_string(),
+            ));
+        }
+        let opcode = le32(data, pos + 2)?;
+        let kind = if opcode == SRP_MSG_OPCODE || (opcode & 0xFFFF) == 0 {
+            SrpKind::Message
+        } else if opcode == SRP_SELECT_OPCODE {
+            SrpKind::Select
+        } else {
+            SrpKind::Other
+        };
+        let min_text_off = match kind {
+            SrpKind::Message => 6,
+            SrpKind::Select => 9,
+            SrpKind::Other => 0,
+        };
+        if len < min_text_off {
+            return Err(bad(
+                at as u64,
+                "instruction long enough for its opcode",
+                len.to_string(),
+            ));
+        }
+        instrs.push(SrpInstruction {
+            off: at,
+            len,
+            kind,
+        });
+        pos += len;
+        let _ = i;
+    }
+    Ok(instrs)
+}
+
+/// Byte range of an instruction's text.
+fn srp_text_range(ins: &SrpInstruction) -> (usize, usize) {
+    let start = ins.off
+        + match ins.kind {
+            SrpKind::Message => 6,
+            SrpKind::Select => 9,
+            SrpKind::Other => 6,
+        };
+    (start, ins.off + ins.len)
+}
+
+/// Split a select payload into ` dchoice,label` groups (choice, label).
+fn srp_select_groups(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(" d") {
+        let start = search + rel + 2;
+        let rest = &text[start..];
+        let Some(comma) = rest.find(',') else {
+            break;
+        };
+        let label: String = rest[comma + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if label.is_empty() {
+            search = start;
+            continue;
+        }
+        out.push((rest[..comma].to_string(), label.clone()));
+        search = start + comma + 1 + label.len();
+    }
+    out
+}
+
+/// Splice translated choices into the select payload, keeping labels,
+/// ` d` markers and inter-group separators verbatim. ASCII commas in a
+/// translation become full-width (they would break the group grammar —
+/// VNTT does the same in `GetNextString`).
+fn srp_select_splice(orig: &str, translated: &[Option<String>]) -> String {
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut k = 0usize;
+    let mut search = 0usize;
+    while let Some(rel) = orig[search..].find(" d") {
+        let start = search + rel + 2;
+        let rest = &orig[start..];
+        let Some(comma) = rest.find(',') else {
+            break;
+        };
+        let label_len = rest[comma + 1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .count();
+        if label_len == 0 {
+            search = start;
+            continue;
+        }
+        let choice_end = start + comma;
+        out.push_str(&orig[last..start]);
+        let choice = &orig[start..choice_end];
+        match translated.get(k).and_then(|t| t.clone()) {
+            Some(t) => out.push_str(&t.replace(',', "，")),
+            None => out.push_str(choice),
+        }
+        last = choice_end;
+        k += 1;
+        search = choice_end + 1 + label_len;
+    }
+    out.push_str(&orig[last..]);
+    out
+}
+
+/// Apply translations to one script, splicing texts and patching the
+/// length words (BinaryPatcher discipline: copy up to each text start,
+/// replace, patch the i16 measured from the instruction start).
+fn rebuild_srp(
+    data: &[u8],
+    instrs: &[SrpInstruction],
+    lookup: &dyn Fn(&str) -> Option<String>,
+    id_prefix: &str,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut last = 0usize;
+    let mut idx = 0usize; // instruction index (id component)
+    for ins in instrs {
+        if ins.kind == SrpKind::Other {
+            continue; // copied verbatim below via the last cursor
+        }
+        let (text_start, text_end) = srp_text_range(ins);
+        if text_start > text_end || text_end > data.len() {
+            return Err(bad(text_start as u64, "instruction text within file", "overrun"));
+        }
+        let orig = vnforge_core::TextEncoding::ShiftJis.decode(&data[text_start..text_end]);
+        let new_text = match ins.kind {
+            SrpKind::Message => {
+                // `name,message` or a bare message; `\n` escapes
+                let name_t = lookup(&format!("{id_prefix}:{idx}:nm"));
+                let msg_t = lookup(&format!("{id_prefix}:{idx}:tx"));
+                match orig.split_once(',') {
+                    Some((name, msg)) if !msg.is_empty() => {
+                        let n = name_t.as_deref().map(|t| t.replace(',', "，")).unwrap_or_else(|| name.to_string());
+                        let m = msg_t.as_deref().map(|t| t.replace(',', "，")).unwrap_or_else(|| msg.to_string());
+                        format!("{n},{m}")
+                    }
+                    _ => msg_t
+                        .as_deref()
+                        .map(|m| m.replace(',', "，"))
+                        .unwrap_or_else(|| orig.clone()),
+                }
+            }
+            SrpKind::Select => {
+                let groups = srp_select_groups(&orig);
+                let translated: Vec<Option<String>> = groups
+                    .iter()
+                    .enumerate()
+                    .map(|(k, _)| lookup(&format!("{id_prefix}:{idx}:c{k}")))
+                    .collect();
+                srp_select_splice(&orig, &translated)
+            }
+            SrpKind::Other => unreachable!(),
+        };
+        let new_bytes = vnforge_core::TextEncoding::ShiftJis.encode(&new_text);
+        out.extend_from_slice(&data[last..text_start]);
+        let instr_out_start = out.len() - (text_start - ins.off);
+        out.extend_from_slice(&new_bytes);
+        // patch the i16 length word (total instruction bytes - 2)
+        let total = (out.len() - instr_out_start - 2) as i16;
+        out[instr_out_start..instr_out_start + 2].copy_from_slice(&total.to_le_bytes());
+        last = ins.off + ins.len;
+        idx += 1;
+    }
+    out.extend_from_slice(&data[last..]);
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 
 pub struct TmrHiroAdapter;
 
@@ -300,11 +569,25 @@ impl EngineAdapter for TmrHiroAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
-        // SRP script semantics are not publicly documented (PACkager has no
-        // script layer) — documented limitation, not a guess.
-        tracing::warn!("tmrhiro: `.srp` script text has no public reference");
-        Ok(Vec::new())
+    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let mut out = Vec::new();
+        if let Ok(pac) = parse_pac(&data) {
+            for e in &pac.entries {
+                let blob = entry_bytes(&data, &pac, e)?;
+                if guess_extension(blob) == "srp" {
+                    push_srp_entries(&mut out, &format!("{}.srp", e.name), blob)?;
+                }
+            }
+        } else {
+            // stand-alone .srp script
+            let name = input
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("script.srp");
+            push_srp_entries(&mut out, name, &data)?;
+        }
+        Ok(out)
     }
 
     fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
@@ -314,23 +597,44 @@ impl EngineAdapter for TmrHiroAdapter {
             return Ok(());
         }
         let pac = parse_pac(&data)?;
-        // Rebuild: header + index with verbatim name fields and offsets,
-        // data region verbatim. There is no text layer, so translations
-        // cannot modify any payload — the rebuild exercises the rewrite
-        // path and stays structurally identical.
-        let mut out = Vec::with_capacity(data.len());
-        out.extend_from_slice(&(pac.entries.len() as u16).to_le_bytes());
-        out.push(pac.name_len as u8);
-        out.extend_from_slice(&(pac.raw_data_offset as u32).to_le_bytes());
+        // Payloads: translated .srp scripts spliced with patched length
+        // words, everything else verbatim.
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(pac.entries.len());
         for e in &pac.entries {
-            out.extend_from_slice(&e.name_field);
-            match pac.version {
-                Version::V1 => out.extend_from_slice(&(e.offset as u32).to_le_bytes()),
-                Version::V2 => out.extend_from_slice(&e.offset.to_le_bytes()),
+            let blob = entry_bytes(&data, &pac, e)?;
+            if guess_extension(blob) == "srp" {
+                let instrs = parse_srp(blob)?;
+                let id_prefix = format!("{}.srp", e.name);
+                let rebuilt =
+                    rebuild_srp(blob, &instrs, &|id| translations.get(id).cloned(), &id_prefix)?;
+                payloads.push(rebuilt);
+            } else {
+                payloads.push(blob.to_vec());
             }
-            out.extend_from_slice(&(e.size as u32).to_le_bytes());
         }
-        out.extend_from_slice(&data[pac.raw_data_offset..]);
+        // Rebuild: header + index with verbatim name fields, offsets
+        // recomputed over the new payload sizes (translated .srp scripts
+        // grow/shrink), payloads re-emitted in order.
+        let mut header = Vec::new();
+        header.extend_from_slice(&(pac.entries.len() as u16).to_le_bytes());
+        header.push(pac.name_len as u8);
+        header.extend_from_slice(&(pac.raw_data_offset as u32).to_le_bytes());
+        let mut index = Vec::new();
+        let mut cursor: u64 = 0;
+        for (e, blob) in pac.entries.iter().zip(payloads.iter()) {
+            index.extend_from_slice(&e.name_field);
+            match pac.version {
+                Version::V1 => index.extend_from_slice(&(cursor as u32).to_le_bytes()),
+                Version::V2 => index.extend_from_slice(&cursor.to_le_bytes()),
+            }
+            index.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            cursor += blob.len() as u64;
+        }
+        let mut out = header;
+        out.extend_from_slice(&index);
+        for blob in &payloads {
+            out.extend_from_slice(blob);
+        }
         std::fs::write(output, out).map_err(|e| VnforgeError::io(output, e))?;
         Ok(())
     }
@@ -383,6 +687,66 @@ mod tests {
         let det = registry.detect(&fixture("tmrhiro.pac")).unwrap();
         assert_eq!(det.engine, "tmrhiro");
         assert!(det.confidence > 0.4);
+    }
+
+
+    #[test]
+    fn extract_text_finds_srp_dialogue() {
+        let entries = TmrHiroAdapter
+            .extract_text(&fixture("tmrhiro.pac"))
+            .unwrap();
+        // message with name: `name,message` split
+        assert!(entries.iter().any(|e| e.source == "橘　伊織"));
+        assert!(entries
+            .iter()
+            .any(|e| e.source.contains("静かな昼下がり") && e.source.contains('\n')));
+        // bare message
+        assert!(entries.iter().any(|e| e.source.contains("放課後の廊下")));
+        // select choices
+        assert!(entries.iter().any(|e| e.source == "日向へ行く"));
+        assert!(entries.iter().any(|e| e.source == "戻る"));
+        assert!(entries
+            .iter()
+            .any(|e| e.context.as_deref().unwrap().contains("choice -> ev_day")));
+        // ids are stable: file:instr:slot
+        assert!(entries.iter().all(|e| e.id.starts_with("script1.srp:")));
+    }
+
+    #[test]
+    fn translated_srp_roundtrips() {
+        let entries = TmrHiroAdapter
+            .extract_text(&fixture("tmrhiro.pac"))
+            .unwrap();
+        let mut map = TranslationMap::new();
+        for e in &entries {
+            if e.source.contains("静かな昼下がり") {
+                map.insert(e.id.clone(), "The quiet afternoon,\nsitting by the window.".into());
+            }
+            if e.source == "日向へ行く" {
+                map.insert(e.id.clone(), "Go to the sunny spot".into());
+            }
+        }
+        assert!(!map.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.pac");
+        TmrHiroAdapter
+            .repack(&fixture("tmrhiro.pac"), &map, &out)
+            .unwrap();
+        // re-extract: the translation is present with the [n]-equivalent
+        // newline re-escaped, the select choice spliced in place
+        let rebuilt = TmrHiroAdapter.extract_text(&out).unwrap();
+        let m = rebuilt
+            .iter()
+            .find(|e| e.source.contains("quiet afternoon"))
+            .unwrap();
+        assert!(m.source.contains('\n'));
+        assert!(rebuilt.iter().any(|e| e.source == "Go to the sunny spot"));
+        // untranslated strings survive (labels, other choices, messages)
+        assert!(rebuilt.iter().any(|e| e.source == "戻る"));
+        assert!(rebuilt.iter().any(|e| e.source.contains("放課後の廊下")));
+        // and the PAC re-parses with three entries
+        let pac2 = parse_pac(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(pac2.entries.len(), 3);
     }
 
     #[test]

@@ -24,10 +24,22 @@
 //! 24, 0x100 = EOF, 0x101 = widen, 0x102 = reset, a 0x8900-entry offset
 //! dictionary, overlapped copies) — ported from `Helper.LZW_Uncompresss`.
 //!
-//! No script-text layer: Bincude stops at the container (EscudeEditor, a
-//! different tool, owns the script layer) — documented limitation. Repack:
-//! empty map ⇒ byte-identical copy; rebuild re-derives the keystream from
-//! the original seed and keeps names + contents verbatim.
+//! Script text layer — port of marcussacana/EscudeEditor `BinScript.cs`
+//! (the catalog's reference for Escude BIN scripts; the halfwidth-kana
+//! table originates in regomne/chinesize `ACPX/extBin.py`): a script entry
+//! starts with `ESCR1_00`, then
+//! ```text
+//! u32 string_count · u32 offsets[count] (strings-region-relative,
+//! recomputed on rebuild) · u32 vm_len + VM bytes · u32 unk ·
+//! string_count NUL-terminated CP932 strings in HALF-WIDTH kana
+//! ```
+//! Extraction maps half-width kana to full-width for display (the
+//! reference's `Encoder`), repack maps them back; anything not in the
+//! 66-char table passes through unchanged. Repack: empty map ⇒
+//! byte-identical copy; rebuild re-derives the keystream from the
+//! original seed, keeps names + non-script contents verbatim, and
+//! re-stores translated scripts UNCOMPRESSED (Bincude's own Compile
+//! discipline — its "fake compressor" is disabled by default).
 
 use std::path::Path;
 
@@ -318,6 +330,142 @@ fn entry_contents(data: &[u8], e: &BinEntry) -> Result<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
+// ESCR1_00 script layer (EscudeEditor BinScript.cs port)
+
+const ESCR_SIG: &[u8; 8] = b"ESCR1_00";
+
+/// The halfwidth→fullwidth kana table (66 chars; the third halfwidth char is
+/// U+F8F0, a private-use space used by the engine). Anything not in the
+/// table passes through unchanged on both directions.
+const HALF_GANA: &str = "!?\u{F8F0}\u{FF61}\u{FF62}\u{FF63}\u{FF64}\u{FF65}\u{FF66}\u{FF67}\u{FF68}\u{FF69}\u{FF6A}\u{FF6B}\u{FF6C}\u{FF6D}\u{FF6E}\u{FF6F}\u{FF70}\u{FF71}\u{FF72}\u{FF73}\u{FF74}\u{FF75}\u{FF76}\u{FF77}\u{FF78}\u{FF79}\u{FF7A}\u{FF7B}\u{FF7C}\u{FF7D}\u{FF7E}\u{FF7F}\u{FF80}\u{FF81}\u{FF82}\u{FF83}\u{FF84}\u{FF85}\u{FF86}\u{FF87}\u{FF88}\u{FF89}\u{FF8A}\u{FF8B}\u{FF8C}\u{FF8D}\u{FF8E}\u{FF8F}\u{FF90}\u{FF91}\u{FF92}\u{FF93}\u{FF94}\u{FF95}\u{FF96}\u{FF97}\u{FF98}\u{FF99}\u{FF9A}\u{FF9B}\u{FF9C}\u{FF9D}\u{FF9E}\u{FF9F}";
+const FULL_GANA: &str = "！？　。「」、…をぁぃぅぇぉゃゅょっーあいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわん゛゜";
+
+fn half_to_full(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            for (i, h) in HALF_GANA.chars().enumerate() {
+                if h == c {
+                    return FULL_GANA.chars().nth(i).unwrap_or(c);
+                }
+            }
+            c
+        })
+        .collect()
+}
+
+fn full_to_half(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            for (i, f) in FULL_GANA.chars().enumerate() {
+                if f == c {
+                    return HALF_GANA.chars().nth(i).unwrap_or(c);
+                }
+            }
+            c
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct EscrScript {
+    /// Verbatim VM blob (with its u32 length prefix).
+    vm: Vec<u8>,
+    unk: u32,
+    /// Raw (half-width) string bytes without terminators.
+    strings: Vec<Vec<u8>>,
+}
+
+fn parse_escr(data: &[u8]) -> Result<EscrScript> {
+    if data.len() < 8 + 4 {
+        return Err(bad(0, "ESCR1_00 header", "short file"));
+    }
+    if &data[..8] != ESCR_SIG {
+        return Err(bad(0, "ESCR1_00", "other bytes"));
+    }
+    let count = le32(data, 8)? as usize;
+    if count > 1_000_000 {
+        return Err(bad(8, "sane string count", count.to_string()));
+    }
+    let mut pos = 12 + count * 4;
+    if pos + 4 > data.len() {
+        return Err(bad(pos as u64, "offsets region", "truncated"));
+    }
+    let vm_len = le32(data, pos)? as usize;
+    pos += 4;
+    let vm_end = pos
+        .checked_add(vm_len)
+        .ok_or_else(|| VnforgeError::engine("escude", "vm length overflow"))?;
+    if vm_end + 4 > data.len() {
+        return Err(bad(pos as u64 - 4, "vm within file", "truncated"));
+    }
+    let vm = data[pos - 4..vm_end].to_vec();
+    pos = vm_end;
+    let unk = le32(data, pos)?;
+    pos += 4;
+    let mut strings = Vec::with_capacity(count);
+    for _ in 0..count {
+        let start = pos;
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= data.len() {
+            return Err(bad(start as u64, "NUL-terminated string", "unterminated"));
+        }
+        strings.push(data[start..pos].to_vec());
+        pos += 1;
+    }
+    Ok(EscrScript { vm, unk, strings })
+}
+
+/// Rebuild an ESCR script with translated strings (full→half mapped,
+/// offsets recomputed like `BinScript.Export`).
+fn rebuild_escr(script: &EscrScript, translated: &dyn Fn(usize) -> Option<String>) -> Vec<u8> {
+    let strings: Vec<Vec<u8>> = script
+        .strings
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            let orig = vnforge_core::TextEncoding::ShiftJis.decode(raw);
+            let new = translated(i).map(|t| half_to_full(&t)).unwrap_or(orig);
+            vnforge_core::TextEncoding::ShiftJis.encode(&full_to_half(&new))
+        })
+        .collect();
+    let mut out = Vec::new();
+    out.extend_from_slice(ESCR_SIG);
+    out.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    let mut offset = 0u32;
+    for s in &strings {
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += s.len() as u32 + 1;
+    }
+    out.extend_from_slice(&script.vm);
+    out.extend_from_slice(&script.unk.to_le_bytes());
+    for s in &strings {
+        out.extend_from_slice(s);
+        out.push(0);
+    }
+    out
+}
+
+/// Extract TextEntries from one ESCR payload (file = entry name for ids).
+fn push_escr_entries(out: &mut Vec<TextEntry>, file: &str, payload: &[u8]) -> Result<()> {
+    let script = parse_escr(payload)?;
+    for (i, raw) in script.strings.iter().enumerate() {
+        if raw.is_empty() {
+            continue;
+        }
+        let text = half_to_full(&vnforge_core::TextEncoding::ShiftJis.decode(raw));
+        out.push(TextEntry {
+            id: format!("{file}:{i}"),
+            source: text,
+            context: Some(format!("string {i}")),
+            encoding: vnforge_core::TextEncoding::ShiftJis,
+        });
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 
 pub struct EscudeAdapter;
 
@@ -371,11 +519,17 @@ impl EngineAdapter for EscudeAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
-        // The script layer belongs to EscudeEditor (not our cited
-        // reference); Bincude documents the container only — so does vnforge.
-        tracing::warn!("escude: script text is outside Bincude's reference scope");
-        Ok(Vec::new())
+    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let arc = parse_bin(&data)?;
+        let mut out = Vec::new();
+        for e in &arc.entries {
+            let contents = entry_contents(&data, e)?;
+            if contents.len() >= 8 && &contents[..8] == ESCR_SIG {
+                push_escr_entries(&mut out, &e.name, &contents)?;
+            }
+        }
+        Ok(out)
     }
 
     fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
@@ -387,14 +541,48 @@ impl EngineAdapter for EscudeAdapter {
         let arc = parse_bin(&data)?;
         // Rebuild per Bin.Compile: signature, original seed, obfuscated
         // count and names_len, metadata (name offsets verbatim, contents
-        // offsets recomputed), then the names and contents regions
-        // verbatim — there is no text layer, so contents never change.
+        // offsets + sizes recomputed), then the names region verbatim and
+        // the payloads — translated ESCR scripts re-stored uncompressed
+        // (Bincude's Compile discipline), everything else verbatim.
         let names_start = HEADER_LEN + arc.entries.len() * 12;
-        let contents_total: usize = arc.entries.iter().map(|e| e.contents_size).sum();
+        // Payloads first: ESCR scripts rebuilt, the rest as stored on disk.
+        let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(arc.entries.len());
+        for e in &arc.entries {
+            let stored = stored_contents(&data, e)?.to_vec();
+            let contents = entry_contents(&data, e)?;
+            if contents.len() >= 8 && &contents[..8] == ESCR_SIG {
+                let script = parse_escr(&contents)?;
+                let file = &e.name;
+                let rebuilt = rebuild_escr(&script, &|i| {
+                    translations.get(&format!("{file}:{i}")).cloned()
+                });
+                // Identity check against the DECODED script: raw entries
+                // carry a trailing container NUL (strip it), ACP streams
+                // do not — untouched entries keep their original stored
+                // bytes verbatim.
+                let base = if stored.starts_with(ACP_MAGIC) {
+                    contents.as_slice()
+                } else {
+                    contents.strip_suffix(&[0]).unwrap_or(&contents)
+                };
+                if rebuilt == base {
+                    payloads.push(stored);
+                } else {
+                    let mut blob = rebuilt;
+                    blob.push(0); // contents are always NUL-terminated
+                    payloads.push(blob); // stored raw (Compile discipline)
+                }
+            } else {
+                payloads.push(stored);
+            }
+        }
+        let contents_total: usize = payloads.iter().map(|p| p.len()).sum();
         let names_len = data
             .len()
             .checked_sub(names_start)
-            .and_then(|v| v.checked_sub(contents_total))
+            .and_then(|v| v.checked_sub(
+                arc.entries.iter().map(|e| e.contents_size).sum::<usize>(),
+            ))
             .ok_or_else(|| VnforgeError::engine("escude", "region size underflow"))?;
         let mut seed = arc.seed;
         let mut out = Vec::with_capacity(data.len());
@@ -403,11 +591,11 @@ impl EngineAdapter for EscudeAdapter {
         out.extend_from_slice(&((arc.entries.len() as u32) ^ next_key(&mut seed)).to_le_bytes());
         out.extend_from_slice(&((names_len as u32) ^ next_key(&mut seed)).to_le_bytes());
         let mut cursor = names_start + names_len;
-        for e in &arc.entries {
+        for (e, blob) in arc.entries.iter().zip(payloads.iter()) {
             out.extend_from_slice(&(e.name_off as u32).to_le_bytes());
             out.extend_from_slice(&(cursor as u32).to_le_bytes());
-            out.extend_from_slice(&(e.contents_size as u32).to_le_bytes());
-            cursor += e.contents_size;
+            out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            cursor += blob.len();
         }
         // The metadata was written plain; obfuscate it with the same
         // keystream position (count + names_len already consumed).
@@ -415,15 +603,11 @@ impl EngineAdapter for EscudeAdapter {
         let mut meta = out.split_off(meta_start);
         decrypt_xor(&mut meta, &mut seed);
         out.extend_from_slice(&meta);
-        out.extend_from_slice(&data[names_start..]);
-        // sanity: the recomputed layout must land exactly at the data end
-        if out.len() != data.len() {
-            return Err(bad(
-                0,
-                "rebuilt layout to match the original",
-                format!("{} vs {} bytes", out.len(), data.len()),
-            ));
+        out.extend_from_slice(&data[names_start..names_start + names_len]);
+        for blob in &payloads {
+            out.extend_from_slice(blob);
         }
+        let _ = contents_total;
         std::fs::write(output, out).map_err(|e| VnforgeError::io(output, e))?;
         Ok(())
     }
@@ -445,12 +629,78 @@ mod tests {
         let rep = EscudeAdapter
             .unpack(&fixture("escude.bin"), dir.path())
             .unwrap();
-        assert_eq!(rep.files, 3);
+        assert_eq!(rep.files, 4);
         let script = std::fs::read(dir.path().join("script/ev01.s")).unwrap();
-        assert!(script.starts_with(b"ACP-decoded script: "));
+        assert!(script.starts_with(b"ESCR1_00"));
+        assert!(script.ends_with(b"\x00")); // raw entries keep their terminator
+        // the ACP entry decodes to a script too
+        let acp_script = std::fs::read(dir.path().join("script/ev02.s")).unwrap();
+        assert!(acp_script.starts_with(b"ESCR1_00"));
         let raw = std::fs::read(dir.path().join("data/bg01.png")).unwrap();
-        assert!(raw.ends_with(b"\x00")); // raw entries keep their terminator
+        assert!(raw.ends_with(b"\x00"));
         let _ = std::fs::read(dir.path().join("readme.txt")).unwrap();
+    }
+
+    #[test]
+    fn extract_text_finds_escr_dialogue() {
+        let entries = EscudeAdapter
+            .extract_text(&fixture("escude.bin"))
+            .unwrap();
+        // half-width kana mapped to full-width for display
+        assert!(entries
+            .iter()
+            .any(|e| e.source.contains("夜の校舎で、少女は静かに歩いていた。")));
+        assert!(entries.iter().any(|e| e.source.contains("ここはどこ")));
+        // the ACP-stored script contributes too
+        assert!(entries.iter().any(|e| e.source.contains("セーブしますか？")));
+        assert!(entries.iter().any(|e| e.source == "はい"));
+        assert!(entries
+            .iter()
+            .all(|e| e.id.starts_with("script/ev0") && e.id.contains(".s:")));
+    }
+
+    #[test]
+    fn translated_escr_roundtrips() {
+        let entries = EscudeAdapter
+            .extract_text(&fixture("escude.bin"))
+            .unwrap();
+        let mut map = TranslationMap::new();
+        for e in &entries {
+            if e.source.contains("夜の校舎") {
+                map.insert(e.id.clone(), "The night school, she walked quietly.".into());
+            }
+            if e.source.contains("セーブしますか") {
+                map.insert(e.id.clone(), "Save the game?".into());
+            }
+        }
+        assert!(!map.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.bin");
+        EscudeAdapter
+            .repack(&fixture("escude.bin"), &map, &out)
+            .unwrap();
+        let rebuilt = EscudeAdapter.extract_text(&out).unwrap();
+        let m = rebuilt
+            .iter()
+            .find(|e| e.source.contains("night school"))
+            .unwrap();
+        let _ = m;
+        // the ACP entry was re-stored raw (Compile discipline) and
+        // re-parses; the display mapping turns ASCII `?` into `？`
+        // (the reference's Encoder does the same)
+        assert!(rebuilt
+            .iter()
+            .any(|e| e.source.starts_with("Save the game") && e.source.ends_with("？")));
+        // untranslated strings survive (kana still mapped)
+        assert!(rebuilt.iter().any(|e| e.source == "はい"));
+        let bin2 = parse_bin(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(bin2.entries.len(), 4);
+        // the raw asset entries survived verbatim
+        let orig = std::fs::read(fixture("escude.bin")).unwrap();
+        let arc1 = parse_bin(&orig).unwrap();
+        let a = entry_contents(&orig, &arc1.entries[2]).unwrap();
+        let b = entry_contents(&std::fs::read(&out).unwrap(), &bin2.entries[2]).unwrap();
+        assert_eq!(a, b);
     }
 
     #[test]
@@ -495,9 +745,9 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_with_nonempty_map_is_byte_identical_layout() {
-        // No text layer: the rebuild must reproduce the original bytes
-        // even with a non-empty map (nothing to translate).
+    fn rebuild_with_non_matching_map_is_byte_identical_layout() {
+        // A map that matches no string id keeps every stored byte —
+        // including the ACP-compressed script entry.
         let mut map = TranslationMap::new();
         map.insert("nothing".into(), "x".into());
         let dir = tempfile::tempdir().unwrap();
@@ -512,7 +762,7 @@ mod tests {
         // And it re-parses with the same entries.
         let rebuilt = std::fs::read(&out).unwrap();
         let arc2 = parse_bin(&rebuilt).unwrap();
-        assert_eq!(arc2.entries.len(), 3);
+        assert_eq!(arc2.entries.len(), 4);
         assert_eq!(arc2.entries[0].name, "script/ev01.s");
     }
 }
