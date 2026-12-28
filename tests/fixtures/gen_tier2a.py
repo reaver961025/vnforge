@@ -273,7 +273,85 @@ def build_eagls():
         f.write(bytes(pak))
     print("game.idx", len(idx), "bytes; game.pak", len(pak), "bytes")
 
+
+# ---------------------------------------------------------------- AIL
+# crskycode/AIL_Tools Arc.cs: count + length table + entries (u16 flags,
+# u32 original length, payload). LZSS = Okumura with 0x20 fill.
+def ail_lzss_pack(data):
+    N, F, TH = 0x1000, 18, 2
+    frame = bytearray([0x20] * N)
+    r = N - F
+    out = bytearray()
+    i = 0
+    flags = 0
+    flag_count = 0
+    flag_pos = len(out)
+    out.append(0)
+    while i < len(data):
+        best_len = 0
+        best_pos = 0
+        if i + TH + 1 <= len(data):
+            max_len = min(F - 1, len(data) - i)
+            for start in range(N):
+                if start == r:
+                    continue
+                dist = (r - start) % N
+                if dist == 0:
+                    continue
+                limit = min(max_len, dist, F - 1)
+                l = 0
+                while l < limit and frame[(start + l) & (N - 1)] == data[i + l]:
+                    l += 1
+                if l > best_len + TH:
+                    best_len = l - TH - 1
+                    best_pos = start
+        if best_len > 0:
+            nibble = min(best_len, 15)
+            flags |= 0 << flag_count
+            flag_count += 1
+            out.append(best_pos & 0xFF)
+            out.append(((best_pos >> 8) << 4) | nibble)
+            for k in range(nibble + TH + 1):
+                if i >= len(data):
+                    break
+                frame[r] = data[i]
+                i += 1
+                r = (r + 1) & (N - 1)
+        else:
+            flags |= 1 << flag_count
+            flag_count += 1
+            out.append(data[i])
+            frame[r] = data[i]
+            i += 1
+            r = (r + 1) & (N - 1)
+        if flag_count == 8:
+            out[flag_pos] = flags & 0xFF
+            flag_count = 0
+            flags = 0
+            flag_pos = len(out)
+            out.append(0)
+    if flag_count > 0:
+        out[flag_pos] = flags & 0xFF
+    else:
+        out.pop()
+    return bytes(out)
+
+def build_ail():
+    plain = "AIL plain payload.\n".encode("shift-jis")
+    compressible = ("圧縮されたテキスト、長い繰り返し。" * 3).encode("shift-jis")
+    entries = [
+        bytes([0, 0]) + struct.pack("<I", len(plain)) + plain,          # raw
+        bytes([1, 0]) + struct.pack("<I", len(compressible)) + ail_lzss_pack(compressible),
+        b"",                                                             # empty
+    ]
+    out = struct.pack("<I", len(entries)) + b"".join(struct.pack("<I", len(e)) for e in entries)
+    out += b"".join(entries)
+    with open(os.path.join(OUT, "ail.dat"), "wb") as f:
+        f.write(out)
+    print("ail.dat", len(out), "bytes")
+
 if __name__ == "__main__":
     build_edoire()
     build_csystem()
     build_eagls()
+    build_ail()

@@ -47,6 +47,8 @@ pub mod yuris;
 
 #[cfg(feature = "ai6win")]
 pub mod ai6win;
+#[cfg(feature = "ail")]
+pub mod ail;
 #[cfg(feature = "ain")]
 pub mod ain;
 #[cfg(feature = "alk")]
