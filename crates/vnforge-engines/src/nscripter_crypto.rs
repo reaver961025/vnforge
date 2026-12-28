@@ -29,14 +29,16 @@ use vnforge_core::{Result, VnforgeError};
 
 const BLOCK: usize = 1024;
 
-/// Read the per-game password from `VNFORGE_NSCRYPTER_KEY`.
-pub(crate) fn password_from_env() -> Result<Vec<u8>> {
-    match std::env::var("VNFORGE_NSCRYPTER_KEY") {
-        Ok(p) if !p.is_empty() => Ok(p.into_bytes()),
-        _ => Err(VnforgeError::engine(
+/// Resolve the per-game password from the already-looked-up
+/// `VNFORGE_NSCRYPTER_KEY` option value. Pure — no environment access.
+pub(crate) fn password_from_option(value: Option<&str>) -> Result<Vec<u8>> {
+    match value {
+        Some(p) if !p.is_empty() => Ok(p.as_bytes().to_vec()),
+        _ => Err(VnforgeError::missing_key(
             "nscripter",
-            "encrypted NSA archive: password required \
-             (set VNFORGE_NSCRYPTER_KEY to the game password)",
+            "VNFORGE_NSCRYPTER_KEY",
+            "encrypted NSA archive: the game password (ASCII) is required \
+             to decrypt (repack re-encrypts for the same game)",
         )),
     }
 }

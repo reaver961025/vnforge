@@ -22,7 +22,9 @@
 //! (entry = name + offset u32 + size u32); this adapter reads NSA only.
 //!
 //! Encrypted NSAs (whole-file block cipher, GARbro `EncryptedStream.cs`)
-//! need the per-game password, supplied via `VNFORGE_NSCRYPTER_KEY`;
+//! need the per-game password, supplied via the `VNFORGE_NSCRYPTER_KEY`
+//! option (read from `OpContext`; the CLI snapshots it from the
+//! environment);
 //! when the plain index fails to parse on a `.nsa` input the adapter
 //! retries through the decrypting stream and surfaces a typed Engine
 //! error when the password is missing (same contract as encrypted
@@ -31,11 +33,11 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
-use crate::nscripter_crypto::{nsa_crypt, password_from_env};
+use crate::nscripter_crypto::{nsa_crypt, password_from_option};
 
 #[derive(Debug)]
 struct NsaEntry {
@@ -51,8 +53,9 @@ struct NsaEntry {
 ///
 /// Plain parse first (GARbro `TryOpen` cascade); on failure with a `.nsa`
 /// input, retry through the block-cipher stream using the
-/// `VNFORGE_NSCRYPTER_KEY` password. Returns `(plaintext, was_encrypted)`.
-fn load_nsa(input: &Path) -> Result<(Vec<u8>, bool)> {
+/// `VNFORGE_NSCRYPTER_KEY` password (already resolved from the
+/// OpContext). Returns `(plaintext, was_encrypted)`.
+fn load_nsa(input: &Path, password: Option<&str>) -> Result<(Vec<u8>, bool)> {
     let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
     if let Ok(index) = parse_nsa(&data) {
         let _ = index;
@@ -68,8 +71,8 @@ fn load_nsa(input: &Path) -> Result<(Vec<u8>, bool)> {
         // report the original parse error.
         return parse_nsa(&data).map(|_| (data, false));
     }
-    let password = password_from_env()?;
-    let plain = nsa_crypt(&data, &password);
+    let pw = password_from_option(password)?;
+    let plain = nsa_crypt(&data, &pw);
     parse_nsa(&plain).map_err(|_e| {
         VnforgeError::engine(
             "nscripter",
@@ -279,6 +282,20 @@ impl EngineAdapter for NscripterAdapter {
         "nscripter"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Full,
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_NSCRYPTER_KEY",
+                description: "the game password (ASCII), needed only for encrypted NSAs; \
+repack re-encrypts so the output stays valid for the same game",
+                format: KeyFormat::Text,
+            }],
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
         // Unencrypted NSA starts with a big-endian i16 count >= 0 (not a
@@ -308,8 +325,14 @@ impl EngineAdapter for NscripterAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
-        let (data, _enc) = load_nsa(input)?;
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
+        let pw = ctx.options.get("VNFORGE_NSCRYPTER_KEY");
+        let (data, _enc) = load_nsa(input, pw)?;
         let index = parse_nsa(&data)?;
         let mut files = 0usize;
         let mut total_bytes = 0u64;
@@ -327,14 +350,22 @@ impl EngineAdapter for NscripterAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
-        let (data, _enc) = load_nsa(input)?;
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
+        let pw = ctx.options.get("VNFORGE_NSCRYPTER_KEY");
+        let (data, _enc) = load_nsa(input, pw)?;
         let index = parse_nsa(&data)?;
         text_entries(&data, &index)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
-        let (data, encrypted) = load_nsa(input)?;
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
+        let pw = ctx.options.get("VNFORGE_NSCRYPTER_KEY");
+        let (data, encrypted) = load_nsa(input, pw)?;
         if translations.is_empty() && !encrypted {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
@@ -378,7 +409,7 @@ impl EngineAdapter for NscripterAdapter {
         // writer never encrypts, but round-trip fidelity here wins: the
         // output must stay a valid *encrypted* NSA for the same game).
         if encrypted {
-            let password = password_from_env()?;
+            let password = password_from_option(pw)?;
             out = nsa_crypt(&out, &password);
         }
         std::fs::write(output, out).map_err(|e| VnforgeError::io(output, e))?;
@@ -474,7 +505,7 @@ mod tests {
 
     #[test]
     fn encrypted_flow_all_states() {
-        // 1. missing password → typed Engine error naming the env var.
+        // 1. missing password → typed MissingKey error naming the variable.
         std::env::remove_var("VNFORGE_NSCRYPTER_KEY");
         let err = NscripterAdapter
             .unpack(
@@ -483,11 +514,14 @@ mod tests {
             )
             .unwrap_err();
         match &err {
-            VnforgeError::Engine { engine, message } => {
+            VnforgeError::MissingKey {
+                engine, variable, ..
+            } => {
                 assert_eq!(*engine, "nscripter");
-                assert!(message.contains("VNFORGE_NSCRYPTER_KEY"), "{message}");
+                assert_eq!(*variable, "VNFORGE_NSCRYPTER_KEY");
+                assert!(err.to_string().contains("VNFORGE_NSCRYPTER_KEY"), "{}", err);
             }
-            other => panic!("expected Engine error, got {other:?}"),
+            other => panic!("expected MissingKey error, got {other:?}"),
         }
         // 2. wrong password → typed Engine error.
         std::env::set_var("VNFORGE_NSCRYPTER_KEY", "wrong-password");

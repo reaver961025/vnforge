@@ -15,8 +15,8 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, FileEntry, OpContext, ProgressEvent,
+    ProgressPhase, Result, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 /// Every Ren'Py-built archive ships this key ("A fixed key minimizes
@@ -551,6 +551,10 @@ impl EngineAdapter for RenpyAdapter {
         "renpy"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
         if head.as_slice() == b"RPA-3.0 " {
@@ -569,15 +573,24 @@ impl EngineAdapter for RenpyAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (_off, _key, index) = parse_rpa(data.clone())?;
         std::fs::create_dir_all(output_dir).map_err(|e| VnforgeError::io(output_dir, e))?;
-        let results: Vec<Result<(String, u64)>> = index
+        let total = index.len();
+        let results: Vec<(String, u64)> = index
             .iter()
             .collect::<Vec<_>>()
             .par_iter()
-            .map(|(name, entries)| {
+            .enumerate()
+            .map(|(i, (name, entries))| {
+                ctx.check_cancel()?;
                 let mut bytes = Vec::new();
                 for e in entries.iter() {
                     bytes.extend_from_slice(&e.prefix);
@@ -595,17 +608,22 @@ impl EngineAdapter for RenpyAdapter {
                     bytes.extend_from_slice(stored);
                 }
                 write_entry(output_dir, name, &bytes)?;
+                ctx.emit(ProgressEvent {
+                    phase: ProgressPhase::Unpack,
+                    current: i + 1,
+                    total,
+                    entry: Some(name.to_string()),
+                });
                 Ok((name.to_string(), bytes.len() as u64))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut report = UnpackReport {
             output_dir: output_dir.to_path_buf(),
             files: 0,
             total_bytes: 0,
             entry_names: Vec::new(),
         };
-        for r in results {
-            let (name, len) = r?;
+        for (name, len) in results {
             report.files += 1;
             report.total_bytes += len;
             report.entry_names.push(name);
@@ -613,7 +631,57 @@ impl EngineAdapter for RenpyAdapter {
         Ok(report)
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn list(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<FileEntry>> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let (_off, _key, index) = parse_rpa(data.clone())?;
+        // One FileEntry per index name. RPA stores no sizes: stored_size is
+        // the summed on-disk segment lengths and uncompressed_size is what
+        // unpack writes (segments plus the pickle prefixes); a name with
+        // several tuples has its segments scattered (offset = first).
+        let mut out = Vec::with_capacity(index.len());
+        for (name, entries) in &index {
+            let mut stored = 0u64;
+            let mut written = 0u64;
+            for e in entries {
+                stored += e.dlen.saturating_sub(e.prefix.len() as u64);
+                written += e.dlen;
+            }
+            out.push(FileEntry {
+                name: name.clone(),
+                offset: entries.first().map(|e| e.offset).unwrap_or(0),
+                stored_size: stored,
+                uncompressed_size: written,
+            });
+        }
+        Ok(out)
+    }
+
+    fn read_entry(&self, input: &Path, entry: &FileEntry, _ctx: &OpContext) -> Result<Vec<u8>> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let (_off, _key, index) = parse_rpa(data.clone())?;
+        let entries = index.get(&entry.name).ok_or_else(|| {
+            VnforgeError::engine(
+                "renpy",
+                format!("entry `{}` not found in the archive index", entry.name),
+            )
+        })?;
+        let mut bytes = Vec::new();
+        for e in entries.iter() {
+            bytes.extend_from_slice(&e.prefix);
+            let seg_len = e.dlen.saturating_sub(e.prefix.len() as u64) as usize;
+            let start = e.offset as usize;
+            let end = start
+                .checked_add(seg_len)
+                .ok_or_else(|| VnforgeError::engine("renpy", "entry length overflow"))?;
+            let stored = data.get(start..end).ok_or_else(|| {
+                VnforgeError::parse(e.offset, "entry within file", "out of bounds")
+            })?;
+            bytes.extend_from_slice(stored);
+        }
+        Ok(bytes)
+    }
+
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (_off, _key, index) = parse_rpa(data.clone())?;
         let mut out = Vec::new();
@@ -647,7 +715,14 @@ impl EngineAdapter for RenpyAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -656,7 +731,15 @@ impl EngineAdapter for RenpyAdapter {
         let (_off, _key, index) = parse_rpa(data.clone())?;
         let mut body = Vec::new();
         let mut new_index: RpaIndex = BTreeMap::new();
-        for (name, entries) in &index {
+        let total = index.len();
+        for (i, (name, entries)) in index.iter().enumerate() {
+            ctx.check_cancel()?;
+            ctx.emit(ProgressEvent {
+                phase: ProgressPhase::Repack,
+                current: i + 1,
+                total,
+                entry: Some(name.clone()),
+            });
             let translatable = name.ends_with(".rpy");
             let touched = translatable
                 && translations
@@ -718,6 +801,33 @@ mod tests {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")
             .join(name)
+    }
+
+    #[test]
+    fn list_and_read_entry_match_unpack() {
+        let ctx = OpContext::default();
+        let entries = RenpyAdapter.list(&fixture("renpy.rpa"), &ctx).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.name == "script.rpy"));
+        // Differential: read_entry bytes == what unpack writes to disk.
+        let dir = tempfile::tempdir().unwrap();
+        RenpyAdapter
+            .unpack(&fixture("renpy.rpa"), dir.path())
+            .unwrap();
+        for e in &entries {
+            let bytes = RenpyAdapter
+                .read_entry(&fixture("renpy.rpa"), e, &ctx)
+                .unwrap();
+            let on_disk = std::fs::read(dir.path().join(&e.name)).unwrap();
+            assert_eq!(bytes, on_disk, "read_entry != unpack output for {}", e.name);
+        }
+    }
+
+    #[test]
+    fn capabilities_are_full() {
+        let caps = RenpyAdapter.capabilities();
+        assert_eq!(caps, Capabilities::full());
+        assert!(caps.required_keys.is_empty());
     }
 
     #[test]

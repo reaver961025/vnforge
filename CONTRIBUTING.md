@@ -28,18 +28,33 @@ Two main ways to extend vnforge: add an engine adapter, or describe a format dec
        fn probe(&self, path: &Path) -> Option<Detection> {
            // Magic bytes → Detection::certain; extension → Detection::heuristic (≤ 0.5).
        }
-       fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+       fn unpack_with(&self, input: &Path, output_dir: &Path, ctx: &OpContext)
+           -> Result<UnpackReport> {
            // Parse index, extract entries via vnforge_core::write_entry (path-safe),
-           // ideally with rayon par_iter (see kirikiri.rs).
+           // ideally with rayon par_iter (see kirikiri.rs). Long loops:
+           // ctx.check_cancel()? per entry + ctx.emit(ProgressEvent) per entry
+           // (in par_iter: map -> Result + collect::<Result<Vec<_>>>()).
        }
-       fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+       fn extract_text_with(&self, input: &Path, ctx: &OpContext)
+           -> Result<Vec<TextEntry>> {
            // Decode with TextEncoding (Shift-JIS unless proven otherwise!).
        }
-       fn repack(&self, input: &Path, t: &TranslationMap, output: &Path) -> Result<()> {
+       fn repack_with(&self, input: &Path, t: &TranslationMap, output: &Path,
+           ctx: &OpContext) -> Result<()> {
            // Empty-map fast path: byte-identical copy (see acceptance tests).
        }
+       fn capabilities(&self) -> Capabilities {
+           // Honest machine-readable README row: Support::Full / Partial("…")
+           // / Unsupported + the conditional KeySpecs you read from ctx.options.
+       }
+       // list()/read_entry(): implement when the index parse factors out
+       // cleanly; the default is an honest Unsupported.
    }
    ```
+
+   The plain `unpack` / `extract_text` / `repack` spellings are provided
+   methods that delegate with `OpContext::ambient()` — never implement or
+   call those from adapter code.
 
 3. **Register it** — one line in `default_registry()` (`crates/vnforge-engines/src/lib.rs`):
 

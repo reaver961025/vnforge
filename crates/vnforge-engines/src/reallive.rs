@@ -73,8 +73,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -1376,20 +1376,24 @@ fn parse_toc(data: &[u8]) -> Result<SeenArchive> {
     Ok(SeenArchive { entries })
 }
 
-/// Selects the second-level key: embedded table via `VNFORGE_REALLIVE_REGNAME`,
-/// explicit hex key via `VNFORGE_REALLIVE_XOR2_KEY`, statistical derivation,
-/// or a typed error.
-fn select_xor2_key(headers: &[&Header], codes: &[Vec<u8>]) -> Result<Option<Xor2Key>> {
+/// Selects the second-level key: embedded table via the
+/// `VNFORGE_REALLIVE_REGNAME` option, explicit hex key via
+/// `VNFORGE_REALLIVE_XOR2_KEY` (both already resolved from the
+/// OpContext), statistical derivation, or a typed error.
+fn select_xor2_key(
+    headers: &[&Header],
+    codes: &[Vec<u8>],
+    regname: Option<&str>,
+    xor2_hex: Option<&str>,
+) -> Result<Option<Xor2Key>> {
     if !headers.iter().any(|h| h.uses_xor2) {
         return Ok(None);
     }
-    if let Ok(regname) = std::env::var("VNFORGE_REALLIVE_REGNAME") {
-        if let Some(key) = known_xor2_key(&regname) {
-            return Ok(Some(key));
-        }
+    if let Some(regname) = regname.and_then(known_xor2_key) {
+        return Ok(Some(regname));
     }
-    if let Ok(hex) = std::env::var("VNFORGE_REALLIVE_XOR2_KEY") {
-        if let Some(key) = parse_hex_key(&hex) {
+    if let Some(hex) = xor2_hex {
+        if let Some(key) = parse_hex_key(hex) {
             return Ok(Some(Xor2Key::single(key)));
         }
         return Err(VnforgeError::engine(
@@ -1399,10 +1403,12 @@ fn select_xor2_key(headers: &[&Header], codes: &[Vec<u8>]) -> Result<Option<Xor2
     }
     match derive_xor2_key(codes) {
         Some(key) => Ok(Some(key)),
-        None => Err(VnforgeError::engine(
+        None => Err(VnforgeError::missing_key(
             "reallive",
-            "scenarios need a second-level XOR key: set VNFORGE_REALLIVE_REGNAME (e.g. \
-             \"KEY\\\\CLANNAD_FV\") or VNFORGE_REALLIVE_XOR2_KEY",
+            "VNFORGE_REALLIVE_XOR2_KEY",
+            "scenarios need a second-level XOR key: set VNFORGE_REALLIVE_XOR2_KEY \
+             (32 hex chars) or VNFORGE_REALLIVE_REGNAME to the game's #REGNAME \
+             (e.g. \"KEY\\CLANNAD_FV\") for the embedded key table",
         )),
     }
 }
@@ -1420,7 +1426,12 @@ fn parse_hex_key(hex: &str) -> Option<[u8; 16]> {
 }
 
 /// Decodes every scenario in the archive (header + XOR2 selection + code).
-fn decode_archive(data: &[u8], arc: &SeenArchive) -> Result<Vec<(i32, Header, Vec<u8>)>> {
+fn decode_archive(
+    data: &[u8],
+    arc: &SeenArchive,
+    regname: Option<&str>,
+    xor2_hex: Option<&str>,
+) -> Result<Vec<(i32, Header, Vec<u8>)>> {
     let mut blocks: Vec<(i32, Header, Vec<u8>)> = Vec::new();
     for &(number, offset, length) in &arc.entries {
         let raw = data
@@ -1452,7 +1463,7 @@ fn decode_archive(data: &[u8], arc: &SeenArchive) -> Result<Vec<(i32, Header, Ve
         })
         .collect();
     let refs: Vec<&Header> = blocks.iter().map(|(_, h, _)| h).collect();
-    let xor2 = select_xor2_key(&refs, &plain_codes)?;
+    let xor2 = select_xor2_key(&refs, &plain_codes, regname, xor2_hex)?;
     let mut out = Vec::with_capacity(blocks.len());
     for ((number, header, _), raw_position) in blocks.into_iter().zip(arc.entries.iter()) {
         let &(position_number, offset, length) = raw_position;
@@ -1735,7 +1746,11 @@ fn png_write(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
 
 /// Decoded scenarios of the input (works for `SEEN.TXT`, a single loose
 /// `SEENnnnn.TXT` block, or any KPRL/RD-block file).
-fn scenarios_of(data: &[u8]) -> Result<Vec<(i32, Header, Vec<u8>)>> {
+fn scenarios_of(
+    data: &[u8],
+    regname: Option<&str>,
+    xor2_hex: Option<&str>,
+) -> Result<Vec<(i32, Header, Vec<u8>)>> {
     // A standalone block carries a strong magic at offset 0 — try it first so
     // large loose scenarios are never mistaken for archives.
     if classify_block(data).is_some() {
@@ -1744,7 +1759,7 @@ fn scenarios_of(data: &[u8]) -> Result<Vec<(i32, Header, Vec<u8>)>> {
             let code = decompress_first_level(data, &header).ok_or_else(|| {
                 VnforgeError::engine("reallive", "scenario code failed to decompress")
             })?;
-            select_xor2_key(&[&header], std::slice::from_ref(&code))?
+            select_xor2_key(&[&header], std::slice::from_ref(&code), regname, xor2_hex)?
         } else {
             None
         };
@@ -1754,7 +1769,7 @@ fn scenarios_of(data: &[u8]) -> Result<Vec<(i32, Header, Vec<u8>)>> {
     if data.len() >= TOC_ENTRIES * 8 {
         let arc = parse_toc(data)?;
         if classify_block(&data[arc.entries[0].1..]).is_some() {
-            return decode_archive(data, &arc);
+            return decode_archive(data, &arc, regname, xor2_hex);
         }
         return Err(bad(
             arc.entries[0].1 as u64,
@@ -1778,6 +1793,30 @@ pub struct RealliveAdapter;
 impl EngineAdapter for RealliveAdapter {
     fn id(&self) -> vnforge_core::EngineId {
         "reallive"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("same-size textout edits only; jump targets are absolute"),
+            extract_text: Support::Full,
+            required_keys: vec![
+                KeySpec {
+                    name: "VNFORGE_REALLIVE_REGNAME",
+                    description: "the game's #REGNAME (e.g. KEY\\CLANNAD_FV) selecting the \
+embedded second-level XOR key table — needed only for scenarios compiled \
+with the second-level XOR",
+                    format: KeyFormat::Text,
+                },
+                KeySpec {
+                    name: "VNFORGE_REALLIVE_XOR2_KEY",
+                    description: "explicit 32-hex-char (16-byte) second-level XOR key — \
+needed only for xor2 titles outside the embedded table (statistical \
+derivation is attempted first)",
+                    format: KeyFormat::HexBytes,
+                },
+            ],
+        }
     }
 
     fn probe(&self, path: &Path) -> Option<Detection> {
@@ -1855,8 +1894,15 @@ impl EngineAdapter for RealliveAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let regname = ctx.options.get("VNFORGE_REALLIVE_REGNAME");
+        let xor2_hex = ctx.options.get("VNFORGE_REALLIVE_XOR2_KEY");
         let mut files = 0usize;
         let mut total_bytes = 0u64;
         if is_pdt(input) {
@@ -1876,7 +1922,7 @@ impl EngineAdapter for RealliveAdapter {
             });
         }
         let mut entry_names = Vec::new();
-        for (number, header, code) in scenarios_of(&data)? {
+        for (number, header, code) in scenarios_of(&data, regname, xor2_hex)? {
             let name = if number == 0 && data.len() < TOC_ENTRIES * 8 {
                 input
                     .file_name()
@@ -1908,10 +1954,12 @@ impl EngineAdapter for RealliveAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let regname = ctx.options.get("VNFORGE_REALLIVE_REGNAME");
+        let xor2_hex = ctx.options.get("VNFORGE_REALLIVE_XOR2_KEY");
         let mut out = Vec::new();
-        for (number, header, code) in scenarios_of(&data)? {
+        for (number, header, code) in scenarios_of(&data, regname, xor2_hex)? {
             let nls = header.rldev_encoding.unwrap_or(Nls::Sjis);
             let spans = parse_script(&code, nls, header.avg2000)?;
             for (k, span) in spans.iter().enumerate() {
@@ -1945,12 +1993,20 @@ impl EngineAdapter for RealliveAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
         }
+        let regname = ctx.options.get("VNFORGE_REALLIVE_REGNAME");
+        let xor2_hex = ctx.options.get("VNFORGE_REALLIVE_XOR2_KEY");
         // Same-size text replacement: jump targets are raw byte offsets into
         // the decompressed code, so a translated textout must occupy exactly
         // the bytes of the original span (short translations are padded with
@@ -1962,7 +2018,7 @@ impl EngineAdapter for RealliveAdapter {
                 op: "repack of PDT bitmaps (images carry no text)",
             });
         }
-        let scenarios = scenarios_of(&data)?;
+        let scenarios = scenarios_of(&data, regname, xor2_hex)?;
         let mut rebuilt: Vec<(i32, Vec<u8>)> = Vec::new();
         for (number, header, code) in scenarios {
             let nls = header.rldev_encoding.unwrap_or(Nls::Sjis);
@@ -2178,7 +2234,7 @@ mod tests {
         let p = dir.path().join("bad.bin");
         std::fs::write(&p, b"KPRX\x01\x02\x03\x04\x05\x06\x07\x08").unwrap();
         assert!(matches!(RealliveAdapter.probe(&p), None));
-        let err = scenarios_of(&std::fs::read(&p).unwrap()).unwrap_err();
+        let err = scenarios_of(&std::fs::read(&p).unwrap(), None, None).unwrap_err();
         assert!(matches!(err, VnforgeError::Parse { .. }));
     }
 

@@ -26,9 +26,10 @@
 //! bytes (index entries are `i32 offset, i32 size` pairs). When
 //! `original_source_header_size > 0` (compressed mode) each chunk is
 //! XOR-crypted then LZSS-packed: exe key (16 bytes, only when
-//! `scn_data_exe_angou_mod != 0`; per-title, via `VNFORGE_SIGLUS_EXE_KEY`)
+//! `scn_data_exe_angou_mod != 0`; per-title, via the `VNFORGE_SIGLUS_EXE_KEY`
+//! option read from `OpContext`)
 //! then the fixed 256-byte easy-angou table (embedded from the references;
-//! overridable via `VNFORGE_SIGLUS_SCENE_KEY`), then Siglus LZSS
+//! overridable via the `VNFORGE_SIGLUS_SCENE_KEY` option), then Siglus LZSS
 //! (`[u32 arc_size][u32 org_size]` + LSB-first flags, literal bit 1,
 //! backref `offset = token >> 4`, `len = (token & 0xf) + 2`).
 //! `original_source_header_size <= 0` is easy-link mode: chunks are plain
@@ -47,8 +48,9 @@
 //! Strings are UTF-16LE; index entries are `[i32 offset][i32 length]` in
 //! UTF-16 code units relative to `str_list_ofs`. Each unit is obfuscated as
 //! `unit ^ ((28807 * str_id) as u16)` (wrapping); some titles store the pool
-//! plain — the codec is selectable with `VNFORGE_SIGLUS_STRING_CODEC=
-//! plain|xor` (default: XOR, the reference default). Speaker names are the
+//! plain — the codec is the `VNFORGE_SIGLUS_STRING_CODEC` option
+//! (`plain|xor`, read from `OpContext`; default: XOR, the reference
+//! default). Speaker names are the
 //! strings pushed before `CD_NAME` and collected in the `namae` table; body
 //! text is pushed before `CD_TEXT`.
 //!
@@ -85,8 +87,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -168,21 +170,24 @@ fn xor_cycle(data: &mut [u8], key: &[u8]) {
     }
 }
 
-fn easy_angou_key() -> Vec<u8> {
+/// The easy-angou table: the `VNFORGE_SIGLUS_SCENE_KEY` option (already
+/// resolved from the OpContext) overrides the embedded reference table.
+fn easy_angou_key(scene_override: Option<&str>) -> Vec<u8> {
     // Per-title tables differ between games (siglus_rs angou.rs); the
     // recovered reference table is the default.
-    if let Ok(hex) = std::env::var("VNFORGE_SIGLUS_SCENE_KEY") {
-        if let Some(key) = parse_hex(&hex, 256) {
-            return key;
-        }
+    if let Some(key) = scene_override.and_then(|hex| parse_hex(hex, 256)) {
+        return key;
     }
     SCENE_KEY.to_vec()
 }
 
-fn exe_angou_key() -> Result<Option<Vec<u8>>> {
-    match std::env::var("VNFORGE_SIGLUS_EXE_KEY") {
-        Ok(hex) => {
-            let key = parse_hex(&hex, 16).ok_or_else(|| {
+/// The per-title exe-angou key from the `VNFORGE_SIGLUS_EXE_KEY` option
+/// (already resolved from the OpContext): None when unset, a typed error
+/// on malformed hex.
+fn exe_angou_key(value: Option<&str>) -> Result<Option<Vec<u8>>> {
+    match value {
+        Some(hex) => {
+            let key = parse_hex(hex, 16).ok_or_else(|| {
                 VnforgeError::engine(
                     "siglus",
                     "VNFORGE_SIGLUS_EXE_KEY must be 32 hex chars (16 bytes)",
@@ -190,7 +195,7 @@ fn exe_angou_key() -> Result<Option<Vec<u8>>> {
             })?;
             Ok(Some(key))
         }
-        Err(_) => Ok(None),
+        None => Ok(None),
     }
 }
 
@@ -490,35 +495,47 @@ fn read_chunk_refs(data: &[u8], header: &PackHeader) -> Result<Vec<ChunkRef>> {
 
 /// Decodes a stored chunk: exe angou → easy angou → LZSS (compressed mode),
 /// or pass-through (easy-link mode).
-fn decode_chunk(header: &PackHeader, chunk: &[u8]) -> Result<Vec<u8>> {
+fn decode_chunk(
+    header: &PackHeader,
+    chunk: &[u8],
+    scene_key: Option<&str>,
+    exe_key: Option<&str>,
+) -> Result<Vec<u8>> {
     if !header.compressed() {
         return Ok(chunk.to_vec());
     }
     let mut buf = chunk.to_vec();
     if header.exe_angou_mod != 0 {
-        if let Some(exe) = exe_angou_key()? {
+        if let Some(exe) = exe_angou_key(exe_key)? {
             xor_cycle(&mut buf, &exe);
         }
     }
-    xor_cycle(&mut buf, &easy_angou_key());
+    xor_cycle(&mut buf, &easy_angou_key(scene_key));
     lzss_unpack(&buf)
 }
 
 /// Encodes a scene for storage (inverse of [`decode_chunk`]; XOR layers
 /// commute so the application order only needs to be consistent).
-fn encode_chunk(header: &PackHeader, scene: &[u8]) -> Result<Vec<u8>> {
+fn encode_chunk(
+    header: &PackHeader,
+    scene: &[u8],
+    scene_key: Option<&str>,
+    exe_key: Option<&str>,
+) -> Result<Vec<u8>> {
     if !header.compressed() {
         return Ok(scene.to_vec());
     }
     let mut buf = lzss_pack(scene);
-    xor_cycle(&mut buf, &easy_angou_key());
+    xor_cycle(&mut buf, &easy_angou_key(scene_key));
     if header.exe_angou_mod != 0 {
-        match exe_angou_key()? {
+        match exe_angou_key(exe_key)? {
             Some(exe) => xor_cycle(&mut buf, &exe),
             None => {
-                return Err(VnforgeError::engine(
+                return Err(VnforgeError::missing_key(
                     "siglus",
-                    "pack uses the exe angou layer; set VNFORGE_SIGLUS_EXE_KEY (32 hex chars)",
+                    "VNFORGE_SIGLUS_EXE_KEY",
+                    "pack uses the exe angou layer; the per-title key is \
+                     32 hex chars (16 bytes)",
                 ))
             }
         }
@@ -590,17 +607,18 @@ struct Scene {
     str_index_cnt: usize,
     str_list_ofs: usize,
     str_cnt: usize,
+    /// Whether the string pool is XOR-obfuscated (`VNFORGE_SIGLUS_STRING_CODEC`
+    /// resolved once at parse time).
+    strings_xored: bool,
 }
 
-/// String table codec: XOR by default (reference default), `plain` opt-in.
-fn strings_xored() -> bool {
-    match std::env::var("VNFORGE_SIGLUS_STRING_CODEC").as_deref() {
-        Ok("plain") => false,
-        _ => true,
-    }
+/// String table codec from the `VNFORGE_SIGLUS_STRING_CODEC` option:
+/// XOR by default (reference default), `plain` opt-in.
+fn strings_xored(codec: Option<&str>) -> bool {
+    codec != Some("plain")
 }
 
-fn parse_scene(chunk: &[u8]) -> Result<Scene> {
+fn parse_scene(chunk: &[u8], strings_xored: bool) -> Result<Scene> {
     if chunk.len() < SCN_HEADER_BYTES {
         return Err(bad(0, "scene header (132 bytes)", "short file"));
     }
@@ -646,6 +664,7 @@ fn parse_scene(chunk: &[u8]) -> Result<Scene> {
         str_index_cnt,
         str_list_ofs,
         str_cnt,
+        strings_xored,
     })
 }
 
@@ -667,7 +686,7 @@ impl Scene {
             self.str_list_ofs,
             ofs,
             len,
-            strings_xored(),
+            self.strings_xored,
             id,
         ))
     }
@@ -918,7 +937,7 @@ fn rebuild_scene(
         let units: Vec<u16> = text.encode_utf16().collect();
         index.push(((pool.len() / 2) as u32, units.len() as u32));
         for unit in units {
-            let stored = if strings_xored() {
+            let stored = if scene.strings_xored {
                 unit ^ key(id)
             } else {
                 unit
@@ -1001,7 +1020,11 @@ fn rebuild_scene(
 // Adapter
 // ---------------------------------------------------------------------------
 
-fn parse_input(data: &[u8]) -> Result<(PackHeader, Vec<Vec<u8>>)> {
+fn parse_input(
+    data: &[u8],
+    scene_key: Option<&str>,
+    exe_key: Option<&str>,
+) -> Result<(PackHeader, Vec<Vec<u8>>)> {
     let header = PackHeader::parse(data)?;
     if header.scene_count() == 0 {
         return Err(bad(0, "at least one scene", "empty pack"));
@@ -1015,7 +1038,7 @@ fn parse_input(data: &[u8]) -> Result<(PackHeader, Vec<Vec<u8>>)> {
         }
         let chunk = &data[r.offset..r.offset + r.size];
         scenes.push(
-            decode_chunk(&header, chunk)
+            decode_chunk(&header, chunk, scene_key, exe_key)
                 .map_err(|e| VnforgeError::engine("siglus", format!("scene {i}: {e}")))?,
         );
     }
@@ -1040,6 +1063,34 @@ pub struct SiglusAdapter;
 impl EngineAdapter for SiglusAdapter {
     fn id(&self) -> vnforge_core::EngineId {
         "siglus"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Full,
+            required_keys: vec![
+                KeySpec {
+                    name: "VNFORGE_SIGLUS_EXE_KEY",
+                    description: "32-hex-char (16-byte) per-title exe angou key, needed only \
+for compressed packs with scn_data_exe_angou_mod != 0",
+                    format: KeyFormat::HexBytes,
+                },
+                KeySpec {
+                    name: "VNFORGE_SIGLUS_SCENE_KEY",
+                    description: "512-hex-char replacement of the embedded 256-byte \
+easy-angou table, needed only for titles whose per-title table differs \
+(the recovered reference table is the default)",
+                    format: KeyFormat::HexBytes,
+                },
+                KeySpec {
+                    name: "VNFORGE_SIGLUS_STRING_CODEC",
+                    description: "how the .ss UTF-16 string pool is obfuscated; default xor",
+                    format: KeyFormat::Choice(vec!["xor", "plain"]),
+                },
+            ],
+        }
     }
 
     fn probe(&self, path: &Path) -> Option<Detection> {
@@ -1094,8 +1145,15 @@ impl EngineAdapter for SiglusAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let scene_key = ctx.options.get("VNFORGE_SIGLUS_SCENE_KEY");
+        let exe_key = ctx.options.get("VNFORGE_SIGLUS_EXE_KEY");
         if header_size_is_132(&data) {
             // A single scene chunk: write it through (already decoded).
             let name = input
@@ -1111,7 +1169,7 @@ impl EngineAdapter for SiglusAdapter {
                 entry_names: vec![name],
             });
         }
-        let (header, scenes) = parse_input(&data)?;
+        let (header, scenes) = parse_input(&data, scene_key, exe_key)?;
         let names = scene_names(&data, &header);
         let mut files = 0usize;
         let mut total = 0u64;
@@ -1134,21 +1192,24 @@ impl EngineAdapter for SiglusAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let scene_key = ctx.options.get("VNFORGE_SIGLUS_SCENE_KEY");
+        let exe_key = ctx.options.get("VNFORGE_SIGLUS_EXE_KEY");
+        let xored = strings_xored(ctx.options.get("VNFORGE_SIGLUS_STRING_CODEC"));
         let mut out = Vec::new();
         if header_size_is_132(&data) {
-            let scene = parse_scene(&data)?;
+            let scene = parse_scene(&data, xored)?;
             push_scene_lines(&scene, "scene", &mut out)?;
             return Ok(out);
         }
-        let (header, scenes) = parse_input(&data)?;
+        let (header, scenes) = parse_input(&data, scene_key, exe_key)?;
         let names = scene_names(&data, &header);
         for (i, scene_bytes) in scenes.iter().enumerate() {
             if scene_bytes.is_empty() {
                 continue;
             }
-            let scene = parse_scene(scene_bytes)
+            let scene = parse_scene(scene_bytes, xored)
                 .map_err(|e| VnforgeError::engine("siglus", format!("scene {i}: {e}")))?;
             let entry = entry_name_for(i, &names);
             push_scene_lines(&scene, &entry, &mut out)?;
@@ -1156,19 +1217,28 @@ impl EngineAdapter for SiglusAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
         }
+        let scene_key = ctx.options.get("VNFORGE_SIGLUS_SCENE_KEY");
+        let exe_key = ctx.options.get("VNFORGE_SIGLUS_EXE_KEY");
+        let xored = strings_xored(ctx.options.get("VNFORGE_SIGLUS_STRING_CODEC"));
         if header_size_is_132(&data) {
-            let scene = parse_scene(&data)?;
+            let scene = parse_scene(&data, xored)?;
             let rebuilt = rebuild_scene(&scene, translations, "scene")?;
             std::fs::write(output, rebuilt).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
         }
-        let (header, scenes) = parse_input(&data)?;
+        let (header, scenes) = parse_input(&data, scene_key, exe_key)?;
         let names = scene_names(&data, &header);
         let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(scenes.len());
         for (i, scene_bytes) in scenes.iter().enumerate() {
@@ -1176,11 +1246,11 @@ impl EngineAdapter for SiglusAdapter {
                 encoded.push(Vec::new());
                 continue;
             }
-            let scene = parse_scene(scene_bytes)
+            let scene = parse_scene(scene_bytes, xored)
                 .map_err(|e| VnforgeError::engine("siglus", format!("scene {i}: {e}")))?;
             let entry = entry_name_for(i, &names);
             let rebuilt = rebuild_scene(&scene, translations, &entry)?;
-            encoded.push(encode_chunk(&header, &rebuilt)?);
+            encoded.push(encode_chunk(&header, &rebuilt, scene_key, exe_key)?);
         }
         // Rebuild the pack: header + name tables + patched scene index (all
         // before scn_data_list_ofs) copied from the source, then the chunks,
@@ -1336,7 +1406,7 @@ mod tests {
     fn corrupt_scene_errors_typed() {
         let mut data = std::fs::read(fixture("scene_single.ss")).unwrap();
         data[0] = 0; // header_size 0 ≠ 132
-        let err = parse_scene(&data).unwrap_err();
+        let err = parse_scene(&data, true).unwrap_err();
         assert!(matches!(err, VnforgeError::Parse { .. }));
     }
 

@@ -187,5 +187,69 @@ pub fn default_registry() -> vnforge_core::Registry {
     {
         builder = builder.register(Arc::new(lsb::LsbAdapter));
     }
+    // The remaining tier2 adapters. These were implemented with module
+    // tests + fixtures but never wired into the registry (a tier2 commit
+    // oversight) — registered now; `cargo test --workspace` confirms no
+    // detection regressions (see the tests below).
+    #[cfg(feature = "csystem")]
+    {
+        builder = builder.register(Arc::new(csystem::CsystemAdapter));
+    }
+    #[cfg(feature = "eagls")]
+    {
+        builder = builder.register(Arc::new(eagls::EaglsAdapter));
+    }
+    #[cfg(feature = "ail")]
+    {
+        builder = builder.register(Arc::new(ail::AilAdapter));
+    }
+    #[cfg(feature = "wildbug")]
+    {
+        builder = builder.register(Arc::new(wildbug::WildbugAdapter));
+    }
     builder.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every feature-enabled adapter must end up in the registry: the
+    /// tier2 csystem/eagls/ail/wildbug modules once shipped unregistered
+    /// by mistake, which silently made `vnforge detect` useless for them.
+    #[test]
+    fn default_registry_registers_every_adapter() {
+        let reg = default_registry();
+        let ids = reg.engine_ids();
+        // 23 historical + csystem, eagls, ail, wildbug (tier2 additions).
+        assert_eq!(ids.len(), 27, "registry contents: {ids:?}");
+        for id in ["csystem", "eagls", "ail", "wildbug"] {
+            assert!(ids.contains(&id), "missing {id}: {ids:?}");
+        }
+    }
+
+    /// No detection regressions from the newly registered adapters: each
+    /// one still claims its own fixture unambiguously through the full
+    /// registry probe cascade.
+    #[test]
+    fn newly_registered_adapters_detect_their_fixtures() {
+        let reg = default_registry();
+        let fixture = |name: &str| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures")
+                .join(name)
+        };
+        let cases = [
+            ("Arc01.dat", "csystem"),
+            ("game.idx", "eagls"),
+            ("ail.dat", "ail"),
+            ("wildbug.wbp", "wildbug"),
+        ];
+        for (file, engine) in cases {
+            let det = reg
+                .detect(&fixture(file))
+                .unwrap_or_else(|e| panic!("detect({file}): {e}"));
+            assert_eq!(det.engine, engine, "{file}: {det:?}");
+        }
+    }
 }

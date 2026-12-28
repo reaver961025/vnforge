@@ -5,7 +5,9 @@
 //! sibling index, `S4IC`/`S3IC` (LZSS-compressed table after a 0x134/4
 //! byte prologue) or `S3IN` (raw table at 0x12C) or `S4AC` (append
 //! index, 0x114). The single-file adapter contract means the index is
-//! supplied via `VNFORGE_EUSHULLY_INDEX` (path to the INI file); without
+//! supplied via the `VNFORGE_EUSHULLY_INDEX` option (path to the INI file,
+//! read from `OpContext`; the CLI snapshots it from the environment);
+//! without
 //! it the adapter reports a typed engine error naming the variable.
 //!
 //! Index table layout after decompression (GARbro `ReadSysIni`):
@@ -24,8 +26,8 @@
 use std::path::{Path, PathBuf};
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -186,11 +188,12 @@ fn parse_sys_ini(data: &[u8]) -> Result<SysIni> {
     Ok(SysIni { arcs })
 }
 
-/// Resolve the index path: `VNFORGE_EUSHULLY_INDEX` env var, else the
-/// sibling `sys4ini.bin` / `sys3ini.bin` next to the ALF file (GARbro
-/// probes the same names first).
-fn index_path_for(alf: &Path) -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("VNFORGE_EUSHULLY_INDEX") {
+/// Resolve the index path: the `VNFORGE_EUSHULLY_INDEX` option (already
+/// resolved from the OpContext), else the sibling `sys4ini.bin` /
+/// `sys3ini.bin` next to the ALF file (GARbro probes the same names
+/// first).
+fn index_path_for(alf: &Path, index_override: Option<&str>) -> Result<PathBuf> {
+    if let Some(p) = index_override {
         let pb = PathBuf::from(p);
         if pb.exists() {
             return Ok(pb);
@@ -207,15 +210,17 @@ fn index_path_for(alf: &Path) -> Result<PathBuf> {
             return Ok(p);
         }
     }
-    Err(VnforgeError::engine(
+    Err(VnforgeError::missing_key(
         "eushully",
-        "ALF archives need their sibling index (sys4ini.bin / sys3ini.bin) or VNFORGE_EUSHULLY_INDEX",
+        "VNFORGE_EUSHULLY_INDEX",
+        "ALF archives need their sibling index (sys4ini.bin / sys3ini.bin) \
+         or an explicit path to the INI file",
     ))
 }
 
 /// Parse the S4IC index and return the entry list for the *ALF file's* name.
-fn entries_for(alf: &Path) -> Result<(Vec<AlfEntry>, Vec<u8>)> {
-    let index_path = index_path_for(alf)?;
+fn entries_for(alf: &Path, index_override: Option<&str>) -> Result<(Vec<AlfEntry>, Vec<u8>)> {
+    let index_path = index_path_for(alf, index_override)?;
     let index = std::fs::read(&index_path).map_err(|e| VnforgeError::io(&index_path, e))?;
     let ini = parse_sys_ini(&index)?;
     let alf_name = alf
@@ -270,6 +275,20 @@ impl EngineAdapter for EushullyAdapter {
         "eushully"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("same-size text edits only"),
+            extract_text: Support::Partial("plain .txt only"),
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_EUSHULLY_INDEX",
+                description: "path to the ALF-side index file (sys4ini.bin / sys3ini.bin / \
+a .AAI), needed only when the sibling files are not probed automatically",
+                format: KeyFormat::FilePath,
+            }],
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         // The ALF blob is headerless; only the INI carries a magic. Probe
         // on the INI so `detect` routes the pair, and on a bare .alf we
@@ -291,8 +310,13 @@ impl EngineAdapter for EushullyAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
-        let (list, data) = entries_for(input)?;
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
+        let (list, data) = entries_for(input, ctx.options.get("VNFORGE_EUSHULLY_INDEX"))?;
         let mut files = 0usize;
         let mut total_bytes = 0u64;
         for e in &list {
@@ -312,18 +336,24 @@ impl EngineAdapter for EushullyAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
-        let (list, data) = entries_for(input)?;
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
+        let (list, data) = entries_for(input, ctx.options.get("VNFORGE_EUSHULLY_INDEX"))?;
         Ok(text_entries(&list, &data))
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
         // The INI (the real index) cannot be rewritten by us: GARbro marks
         // the format CanWrite=false and the offsets live in a second file.
         // Supported path: byte-identical copy, or translated text blobs
         // rewritten in place (sizes equal) when translations preserve the
         // byte length — otherwise a typed Unsupported error explains why.
-        let (list, data) = entries_for(input)?;
+        let (list, data) = entries_for(input, ctx.options.get("VNFORGE_EUSHULLY_INDEX"))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
@@ -411,7 +441,12 @@ mod tests {
         let err = EushullyAdapter
             .unpack(&fixture("eushully.alf"), dir.path())
             .unwrap_err();
-        assert!(matches!(err, VnforgeError::Engine { .. }));
+        assert!(
+            matches!(err, VnforgeError::MissingKey { variable, .. }
+                if variable == "VNFORGE_EUSHULLY_INDEX"),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains("VNFORGE_EUSHULLY_INDEX"), "{err}");
     }
 
     #[test]

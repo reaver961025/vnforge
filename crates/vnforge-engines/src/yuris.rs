@@ -26,8 +26,9 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, FileEntry, OpContext, ProgressEvent,
+    ProgressPhase, Result, Support, TextEncoding, TextEntry, TranslationMap, UnpackReport,
+    VnforgeError,
 };
 
 /// Decrypt-name table for archive_version 481 (from akaibu's
@@ -223,6 +224,18 @@ impl EngineAdapter for YurisAdapter {
         "yu-ris"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Partial(
+                "plain .txt/.s entries only; .ybn string pools are undocumented \
+(not guessed)",
+            ),
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 4);
         if head.as_slice() == b"YPF\x00" {
@@ -241,30 +254,44 @@ impl EngineAdapter for YurisAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (_v, _t, entries) = parse_ypf(data.clone())?;
         std::fs::create_dir_all(output_dir).map_err(|e| VnforgeError::io(output_dir, e))?;
-        let results: Vec<Result<(String, u64)>> = entries
+        let total = entries.len();
+        let results: Vec<(String, u64)> = entries
             .par_iter()
-            .map(|e| {
+            .enumerate()
+            .map(|(i, e)| {
+                ctx.check_cancel()?;
                 let stored = stored_bytes(&data, e)?;
                 let bytes = if e.compressed { inflate(stored)? } else { stored.to_vec() };
                 if bytes.len() != e.file_size as usize {
                     tracing::warn!(entry = %e.name, "size mismatch: index {} != decompressed {}", e.file_size, bytes.len());
                 }
                 write_entry(output_dir, &e.name, &bytes)?;
+                ctx.emit(ProgressEvent {
+                    phase: ProgressPhase::Unpack,
+                    current: i + 1,
+                    total,
+                    entry: Some(e.name.clone()),
+                });
                 Ok((e.name.clone(), bytes.len() as u64))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut report = UnpackReport {
             output_dir: output_dir.to_path_buf(),
             files: 0,
             total_bytes: 0,
             entry_names: Vec::new(),
         };
-        for r in results {
-            let (name, len) = r?;
+        for (name, len) in results {
             report.files += 1;
             report.total_bytes += len;
             report.entry_names.push(name);
@@ -272,7 +299,41 @@ impl EngineAdapter for YurisAdapter {
         Ok(report)
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn list(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<FileEntry>> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let (_v, _t, entries) = parse_ypf(data.clone())?;
+        Ok(entries
+            .iter()
+            .map(|e| FileEntry {
+                name: e.name.clone(),
+                offset: e.offset,
+                stored_size: e.stored_size as u64,
+                uncompressed_size: e.file_size as u64,
+            })
+            .collect())
+    }
+
+    fn read_entry(&self, input: &Path, entry: &FileEntry, _ctx: &OpContext) -> Result<Vec<u8>> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let (_v, _t, entries) = parse_ypf(data.clone())?;
+        let e = entries
+            .iter()
+            .find(|e| e.name == entry.name)
+            .ok_or_else(|| {
+                VnforgeError::engine(
+                    "yu-ris",
+                    format!("entry `{}` not found in the archive index", entry.name),
+                )
+            })?;
+        let stored = stored_bytes(&data, e)?;
+        if e.compressed {
+            inflate(stored)
+        } else {
+            Ok(stored.to_vec())
+        }
+    }
+
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (_v, _t, entries) = parse_ypf(data.clone())?;
         // YBN script string pools are not publicly documented; per the
@@ -280,7 +341,14 @@ impl EngineAdapter for YurisAdapter {
         text_entries(&data, &entries)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -293,7 +361,15 @@ impl EngineAdapter for YurisAdapter {
         let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
         let mut flags: Vec<bool> = Vec::with_capacity(entries.len());
         let mut file_sizes: Vec<u32> = Vec::with_capacity(entries.len());
-        for e in &entries {
+        let total = entries.len();
+        for (i, e) in entries.iter().enumerate() {
+            ctx.check_cancel()?;
+            ctx.emit(ProgressEvent {
+                phase: ProgressPhase::Repack,
+                current: i + 1,
+                total,
+                entry: Some(e.name.clone()),
+            });
             let mut blob = stored_bytes(&data, e)?.to_vec();
             let mut compressed = e.compressed;
             let mut file_size = e.file_size;
@@ -390,6 +466,43 @@ mod tests {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")
             .join(name)
+    }
+
+    #[test]
+    fn list_and_read_entry_match_unpack() {
+        let ctx = OpContext::default();
+        let entries = YurisAdapter.list(&fixture("yuris.ypf"), &ctx).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["scenario/first.ybn", "data/title.png", "readme.txt"]
+        );
+        // Differential: read_entry bytes == what unpack writes to disk.
+        let dir = tempfile::tempdir().unwrap();
+        YurisAdapter
+            .unpack(&fixture("yuris.ypf"), dir.path())
+            .unwrap();
+        for e in &entries {
+            let bytes = YurisAdapter
+                .read_entry(&fixture("yuris.ypf"), e, &ctx)
+                .unwrap();
+            let on_disk = std::fs::read(dir.path().join(&e.name)).unwrap();
+            assert_eq!(bytes, on_disk, "read_entry != unpack output for {}", e.name);
+        }
+    }
+
+    #[test]
+    fn capabilities_report_text_limitation() {
+        let caps = YurisAdapter.capabilities();
+        assert_eq!(caps.unpack, Support::Full);
+        assert_eq!(caps.repack, Support::Full);
+        assert_eq!(
+            caps.extract_text,
+            Support::Partial(
+                "plain .txt/.s entries only; .ybn string pools are undocumented (not guessed)"
+            )
+        );
+        assert!(caps.required_keys.is_empty());
     }
 
     #[test]
