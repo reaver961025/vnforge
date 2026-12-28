@@ -134,6 +134,12 @@ crates/
   vnforge-engines/  # one module per engine, feature-gated
     src/kirikiri.rs src/renpy.rs src/yuris.rs
   vnforge-cli/      # `vnforge` binary (clap derive)
+  vnforge-gui/      # `vnforge-gui` binary (eframe/egui + modern-egui):
+                    # drag&drop detect → OpenArchive browsing, per-entry
+                    # preview (UTF-8/UTF-16/Shift-JIS/hex), unpack /
+                    # extract-text / repack with progress + cancel,
+                    # MissingKey-driven key dialog. Rust 1.95 MSRV
+                    # (eframe 0.38); the rest of the workspace keeps 1.75.
 tests/fixtures/     # free-license fixtures + gen_fixtures.py generator
 ```
 
@@ -167,8 +173,9 @@ Plugins: static compilation with feature flags (`--features kirikiri,renpy`) for
 
 ```bash
 cargo build --release
-cargo test          # 200 tests across core/engines/cli
+cargo test          # 219 tests across core/engines/cli/gui
 ./target/release/vnforge --help
+cargo run -p vnforge-gui --release   # the GUI (needs a desktop; Rust >= 1.95)
 ```
 
 Regenerate the fixtures (free content, Python):
@@ -179,4 +186,4 @@ python3 tests/fixtures/gen_fixtures.py
 
 ## Status
 
-MVP complete per the roadmap: core + detection, three engines (Kirikiri full round-trip, Ren'Py full round-trip, YU-RIS unpack), CLI, tests. Not in the MVP (per plan): GUI (iced), resource conversion (TLG/G00 → PNG), more engines (NScripter, AdvHD, Artemis…) — the extension point is one trait + one registry line.
+MVP complete per the roadmap: core + detection, three engines (Kirikiri full round-trip, Ren'Py full round-trip, YU-RIS unpack), CLI, tests. The embedded API is GUI-ready (OpContext, OpenArchive handles, capabilities, MissingKey) and the first GUI milestone ships as `vnforge-gui` (eframe/egui with the modern-egui theme — see "Workspace layout"): archive explorer + file flow. Still future work: the translation-editor GUI milestone, resource conversion (TLG/G00 → PNG), dynamic plugins (`abi_stable`).

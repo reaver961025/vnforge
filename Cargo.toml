@@ -17,6 +17,7 @@ members = [
     "crates/vnforge-core",
     "crates/vnforge-engines",
     "crates/vnforge-cli",
+    "crates/vnforge-gui",
 ]
 
 [workspace.package]
