@@ -204,6 +204,76 @@ def build_csystem():
     print("Arc01.dat", len(index), "bytes; Arc04.dat", len(content), "bytes")
 
 
+# ---------------------------------------------------------------- EAGLS
+# vagmr/Eagls_engine_tool (MIT): IDX = encrypted 28-byte slot table (10000
+# slots) + plaintext u32 seed; cipher = XOR with INDEX_KEY[msvc_rand % 46]
+# per byte. Offsets carry base 5963. DAT scripts: 3600-byte header (100
+# label records) + body with every-other-byte XOR (EAGLS_SYSTEM, msvc rand
+# seeded by the last byte, sign-extended) + NUL + seed byte.
+EAGLS_INDEX_KEY = b"1qaz2wsx3edc4rfv5tgb6yhn7ujm8ik,9ol.0p;/-@:^[]"
+EAGLS_DAT_KEY = b"EAGLS_SYSTEM"
+
+class MsvcRand:
+    def __init__(self, seed):
+        self.state = seed & 0xFFFFFFFF
+    def next(self):
+        self.state = (self.state * 214013 + 2531011) & 0xFFFFFFFF
+        return (self.state >> 16) & 0x7FFF
+
+def eagls_dat_body_xor(data, seed):
+    signed = seed - 256 if seed >= 128 else seed
+    r = MsvcRand(signed & 0xFFFFFFFF)
+    i = 3600
+    while i + 1 < len(data):
+        data[i] ^= EAGLS_DAT_KEY[r.next() % 12]
+        i += 2
+
+def build_eagls():
+    # scenario.dat: header with 2 labels pointing at body text, then the
+    # body '#主人公\r\n&1「こんにちは、世界。」\0' + seed byte.
+    labels = [(0, "start", 0), (1, "end", 34)]
+    body = ('#主人公\r\n&1"こんにちは、世界。"\n&2"二行目のテキスト。"\n').encode("shift-jis") + b"\x00"
+    dat = bytearray(b"\x00" * 3600)
+    for slot, name, off in labels:
+        rec = bytearray(36)
+        nb = name.encode("ascii")
+        rec[:len(nb)] = nb
+        struct.pack_into("<I", rec, 32, off)
+        dat[slot * 36:(slot + 1) * 36] = rec
+    dat += body
+    seed = 0x5A
+    dat.append(seed)
+    eagls_dat_body_xor(dat, seed)
+    title_gr = b"\x47\x52" + b"\x00" * 14   # fake GR blob (opaque payload)
+    data_blob = bytes(range(32))
+    entries = [
+        ("scenario.dat", bytes(dat)),
+        ("title.gr", title_gr),
+        ("data.bin", data_blob),
+    ]
+    pak = bytearray()
+    table = bytearray(28 * 10000)
+    for (name, blob), slot in zip(entries, range(len(entries))):
+        off = len(pak) + 5963
+        rec = bytearray(28)
+        nb = name.encode("ascii")
+        rec[:len(nb)] = nb
+        struct.pack_into("<I", rec, 20, off)
+        struct.pack_into("<I", rec, 24, len(blob))
+        table[slot * 28:(slot + 1) * 28] = rec
+        pak += blob
+    seed = 0x1234
+    r = MsvcRand(seed)
+    for i in range(len(table)):
+        table[i] ^= EAGLS_INDEX_KEY[r.next() % 46]
+    idx = bytes(table) + struct.pack("<I", seed)
+    with open(os.path.join(OUT, "game.idx"), "wb") as f:
+        f.write(idx)
+    with open(os.path.join(OUT, "game.pak"), "wb") as f:
+        f.write(bytes(pak))
+    print("game.idx", len(idx), "bytes; game.pak", len(pak), "bytes")
+
 if __name__ == "__main__":
     build_edoire()
     build_csystem()
+    build_eagls()

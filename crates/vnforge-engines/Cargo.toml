@@ -10,7 +10,7 @@ authors.workspace = true
 
 [features]
 default = ["kirikiri", "renpy", "yuris", "nscripter", "artemis", "majiro", "buriko", "link6", "catsystem", "qlie",
-    "bgi", "eushully", "malie", "liar", "ai6win", "alk", "edoire", "csystem", "keypak", "livemaker", "reallive", "siglus", "ain", "lsb"]
+    "bgi", "eushully", "malie", "liar", "ai6win", "alk", "edoire", "csystem", "eagls", "keypak", "livemaker", "reallive", "siglus", "ain", "lsb"]
 kirikiri = []
 renpy = []
 yuris = []
@@ -29,6 +29,7 @@ ai6win = []
 alk = []
 edoire = []
 csystem = []
+eagls = []
 keypak = []
 livemaker = []
 reallive = []

@@ -55,6 +55,8 @@ pub mod alk;
 pub mod bgi;
 #[cfg(feature = "csystem")]
 pub mod csystem;
+#[cfg(feature = "eagls")]
+pub mod eagls;
 #[cfg(feature = "edoire")]
 pub mod edoire;
 #[cfg(feature = "eushully")]
