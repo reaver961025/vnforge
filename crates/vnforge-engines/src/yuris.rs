@@ -22,13 +22,14 @@
 //! heuristic (same policy as the majiro/livemaker adapters).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use vnforge_core::{
-    write_entry, Capabilities, Detection, EngineAdapter, FileEntry, OpContext, ProgressEvent,
-    ProgressPhase, Result, Support, TextEncoding, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, FileEntry, OpContext, OpenArchive,
+    OpenArchiveBuilder, ProgressEvent, ProgressPhase, Result, Support, TextEncoding, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 /// Decrypt-name table for archive_version 481 (from akaibu's
@@ -181,12 +182,12 @@ fn is_plain_text(name: &str) -> bool {
     lower.ends_with(".txt") || lower.ends_with(".s")
 }
 
-fn text_entries(data: &[u8], entries: &[YpfEntry]) -> Result<Vec<TextEntry>> {
+fn text_entries(data: &[u8], entries: &[YpfEntry], ctx: &OpContext) -> Result<Vec<TextEntry>> {
+    let scanned: Vec<&YpfEntry> = entries.iter().filter(|e| is_plain_text(&e.name)).collect();
+    let total = scanned.len();
     let mut out = Vec::new();
-    for e in entries {
-        if !is_plain_text(&e.name) {
-            continue;
-        }
+    for (si, e) in scanned.iter().enumerate() {
+        ctx.check_cancel()?;
         let stored = stored_bytes(data, e)?;
         let bytes = if e.compressed {
             inflate(stored)?
@@ -204,6 +205,12 @@ fn text_entries(data: &[u8], entries: &[YpfEntry]) -> Result<Vec<TextEntry>> {
                 });
             }
         }
+        ctx.emit(ProgressEvent {
+            phase: ProgressPhase::ExtractText,
+            current: si + 1,
+            total,
+            entry: Some(e.name.clone()),
+        });
     }
     Ok(out)
 }
@@ -299,46 +306,47 @@ impl EngineAdapter for YurisAdapter {
         Ok(report)
     }
 
-    fn list(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<FileEntry>> {
+    fn open(&self, input: &Path, _ctx: &OpContext) -> Result<OpenArchive> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (_v, _t, entries) = parse_ypf(data.clone())?;
-        Ok(entries
-            .iter()
-            .map(|e| FileEntry {
+        let shared: Arc<(Vec<u8>, Vec<YpfEntry>)> = Arc::new((data, entries));
+        let mut builder = OpenArchiveBuilder::new("yu-ris", input);
+        for e in &shared.1 {
+            let entry = FileEntry {
                 name: e.name.clone(),
                 offset: e.offset,
                 stored_size: e.stored_size as u64,
                 uncompressed_size: e.file_size as u64,
-            })
-            .collect())
-    }
-
-    fn read_entry(&self, input: &Path, entry: &FileEntry, _ctx: &OpContext) -> Result<Vec<u8>> {
-        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let (_v, _t, entries) = parse_ypf(data.clone())?;
-        let e = entries
-            .iter()
-            .find(|e| e.name == entry.name)
-            .ok_or_else(|| {
-                VnforgeError::engine(
-                    "yu-ris",
-                    format!("entry `{}` not found in the archive index", entry.name),
-                )
-            })?;
-        let stored = stored_bytes(&data, e)?;
-        if e.compressed {
-            inflate(stored)
-        } else {
-            Ok(stored.to_vec())
+            };
+            let shared = Arc::clone(&shared);
+            let e = e.clone();
+            builder = builder.entry(entry, move || {
+                let stored = stored_bytes(&shared.0, &e)?;
+                if e.compressed {
+                    inflate(stored)
+                } else {
+                    Ok(stored.to_vec())
+                }
+            });
         }
+        builder.build()
     }
 
-    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
+    fn list(&self, input: &Path, ctx: &OpContext) -> Result<Vec<FileEntry>> {
+        Ok(self.open(input, ctx)?.entries().to_vec())
+    }
+
+    fn read_entry(&self, input: &Path, entry: &FileEntry, ctx: &OpContext) -> Result<Vec<u8>> {
+        self.open(input, ctx)?.read_by_name(&entry.name)
+    }
+
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (_v, _t, entries) = parse_ypf(data.clone())?;
         // YBN script string pools are not publicly documented; per the
         // "do not invent formats" rule only plain-text entries are scanned.
-        text_entries(&data, &entries)
+        text_entries(&data, &entries, ctx)
     }
 
     fn repack_with(
@@ -489,6 +497,27 @@ mod tests {
             let on_disk = std::fs::read(dir.path().join(&e.name)).unwrap();
             assert_eq!(bytes, on_disk, "read_entry != unpack output for {}", e.name);
         }
+    }
+
+    #[test]
+    fn open_handle_browses_without_reparse() {
+        let ctx = OpContext::default();
+        let handle = YurisAdapter.open(&fixture("yuris.ypf"), &ctx).unwrap();
+        assert_eq!(handle.len(), 3);
+        assert_eq!(
+            handle.entries().to_vec(),
+            YurisAdapter.list(&fixture("yuris.ypf"), &ctx).unwrap()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        YurisAdapter
+            .unpack(&fixture("yuris.ypf"), dir.path())
+            .unwrap();
+        for i in 0..handle.len() {
+            let bytes = handle.read_entry(i).unwrap();
+            let on_disk = std::fs::read(dir.path().join(&handle.entry(i).unwrap().name)).unwrap();
+            assert_eq!(bytes, on_disk, "handle read {i} != unpack output");
+        }
+        assert!(handle.read_by_name("nope.txt").is_err());
     }
 
     #[test]

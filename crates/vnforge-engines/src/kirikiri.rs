@@ -21,13 +21,14 @@
 
 use std::io::Read as _;
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use vnforge_core::{
     write_entry, Capabilities, Detection, EngineAdapter, FileEntry, KeyFormat, KeySpec, OpContext,
-    ProgressEvent, ProgressPhase, Result, Support, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    OpenArchive, OpenArchiveBuilder, ProgressEvent, ProgressPhase, Result, Support, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 use crate::kirikiri_crypto::{decrypt_entry, EntryKey};
@@ -290,7 +291,14 @@ fn parse_file_chunk(chunk: &[u8]) -> Result<Xp3File> {
                 f.uncompressed_size = b.u64()?;
                 f.archive_size = b.u64()?;
                 let nchars = b.u16()? as usize; // krkr2: tjs_uint16 name length (XP3Archive.cpp)
-                let name = String::from_utf16le_lossy(b.bytes(nchars * 2)?);
+                                                // String::from_utf16le_lossy is stable since 1.98 (MSRV here
+                                                // is 1.75): decode LE pairs via from_utf16_lossy instead.
+                let raw = b.bytes(nchars * 2)?;
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .collect();
+                let name = String::from_utf16_lossy(&units);
                 f.name = name;
             }
             CHUNK_TIME => f.timestamp = Some(b.u64()?),
@@ -541,14 +549,19 @@ see README \"Encrypted archives & external keys\")",
     }
 
     fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arch = parse_xp3(data)?;
         let crypt = ctx.options.get("VNFORGE_KIRIKIRI_CRYPT");
+        let scripts: Vec<&Xp3File> = arch
+            .files
+            .iter()
+            .filter(|f| f.name.to_lowercase().ends_with(".ks"))
+            .collect();
+        let total = scripts.len();
         let mut entries = Vec::new();
-        for f in &arch.files {
-            if !f.name.to_lowercase().ends_with(".ks") {
-                continue;
-            }
+        for (si, f) in scripts.iter().enumerate() {
+            ctx.check_cancel()?;
             let bytes = file_bytes(&arch, f, crypt)?;
             for (i, line) in ks_lines(&bytes).iter().enumerate() {
                 if is_text_line(line) {
@@ -560,42 +573,44 @@ see README \"Encrypted archives & external keys\")",
                     });
                 }
             }
+            ctx.emit(ProgressEvent {
+                phase: ProgressPhase::ExtractText,
+                current: si + 1,
+                total,
+                entry: Some(f.name.clone()),
+            });
         }
         Ok(entries)
     }
 
-    fn list(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<FileEntry>> {
+    fn open(&self, input: &Path, ctx: &OpContext) -> Result<OpenArchive> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let arch = parse_xp3(data)?;
-        Ok(arch
-            .files
-            .iter()
-            .map(|f| FileEntry {
+        let arch = Arc::new(parse_xp3(data)?);
+        let crypt = ctx.options.get("VNFORGE_KIRIKIRI_CRYPT").map(str::to_owned);
+        let mut builder = OpenArchiveBuilder::new("kirikiri", input);
+        for f in &arch.files {
+            let entry = FileEntry {
                 name: f.name.clone(),
                 // First segment's offset; multi-segment files store the
                 // rest at their own segment offsets (sums below).
                 offset: f.segments.first().map(|s| s.offset).unwrap_or(0),
                 stored_size: f.segments.iter().map(|s| s.stored).sum(),
                 uncompressed_size: f.uncompressed_size,
-            })
-            .collect())
+            };
+            let arch = Arc::clone(&arch);
+            let f = f.clone();
+            let crypt = crypt.clone();
+            builder = builder.entry(entry, move || file_bytes(&arch, &f, crypt.as_deref()));
+        }
+        builder.build()
+    }
+
+    fn list(&self, input: &Path, ctx: &OpContext) -> Result<Vec<FileEntry>> {
+        Ok(self.open(input, ctx)?.entries().to_vec())
     }
 
     fn read_entry(&self, input: &Path, entry: &FileEntry, ctx: &OpContext) -> Result<Vec<u8>> {
-        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let arch = parse_xp3(data)?;
-        let crypt = ctx.options.get("VNFORGE_KIRIKIRI_CRYPT");
-        let f = arch
-            .files
-            .iter()
-            .find(|f| f.name == entry.name)
-            .ok_or_else(|| {
-                VnforgeError::engine(
-                    "kirikiri",
-                    format!("entry `{}` not found in the archive index", entry.name),
-                )
-            })?;
-        file_bytes(&arch, f, crypt)
+        self.open(input, ctx)?.read_by_name(&entry.name)
     }
 
     fn repack_with(
@@ -953,6 +968,76 @@ mod tests {
         let raw = std::fs::read(dir.path().join("first.ks")).unwrap();
         let (ks, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
         assert!(ks.contains("こんにちは"), "decrypted script text: {ks:?}");
+    }
+
+    #[test]
+    fn open_handle_browses_without_reparse() {
+        let ctx = OpContext::default();
+        let handle = KirikiriAdapter
+            .open(&fixture("kirikiri.xp3"), &ctx)
+            .unwrap();
+        assert_eq!(handle.engine(), "kirikiri");
+        assert_eq!(handle.len(), 3);
+        // handle entries == list() (the delegated one-shot path)
+        assert_eq!(
+            handle.entries().to_vec(),
+            KirikiriAdapter
+                .list(&fixture("kirikiri.xp3"), &ctx)
+                .unwrap()
+        );
+        // handle reads == unpack output, by index and by name
+        let dir = tempfile::tempdir().unwrap();
+        KirikiriAdapter
+            .unpack(&fixture("kirikiri.xp3"), dir.path())
+            .unwrap();
+        for i in 0..handle.len() {
+            let bytes = handle.read_entry(i).unwrap();
+            let on_disk = std::fs::read(dir.path().join(&handle.entry(i).unwrap().name)).unwrap();
+            assert_eq!(bytes, on_disk, "handle read {i} != unpack output");
+        }
+        assert_eq!(handle.find("first.ks"), Some(0));
+        assert_eq!(
+            handle.read_by_name("first.ks").unwrap(),
+            std::fs::read(dir.path().join("first.ks")).unwrap()
+        );
+        // typed errors, never panics
+        assert!(handle.read_entry(99).is_err());
+        assert!(handle.read_by_name("ghost.ks").is_err());
+    }
+
+    #[test]
+    fn extract_text_emits_progress_and_honors_cancel() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let ctx = OpContext {
+            progress: Some(std::sync::Arc::new(move |ev: ProgressEvent| {
+                sink.lock().unwrap().push(ev);
+            })),
+            ..OpContext::default()
+        };
+        let entries = KirikiriAdapter
+            .extract_text_with(&fixture("kirikiri.xp3"), &ctx)
+            .unwrap();
+        assert!(!entries.is_empty());
+        let events = events.lock().unwrap();
+        // fixture has exactly one .ks script
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].phase, ProgressPhase::ExtractText);
+        assert_eq!(events[0].total, 1);
+        assert_eq!(events[0].entry.as_deref(), Some("first.ks"));
+        // cancelled token → typed Cancelled before any work
+        let cancelled = OpContext {
+            cancel: {
+                let t = CancelToken::new();
+                t.cancel();
+                t
+            },
+            ..OpContext::default()
+        };
+        let err = KirikiriAdapter
+            .extract_text_with(&fixture("kirikiri.xp3"), &cancelled)
+            .unwrap_err();
+        assert!(matches!(err, VnforgeError::Cancelled), "got {err:?}");
     }
 
     #[test]

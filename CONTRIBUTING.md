@@ -47,8 +47,11 @@ Two main ways to extend vnforge: add an engine adapter, or describe a format dec
            // Honest machine-readable README row: Support::Full / Partial("…")
            // / Unsupported + the conditional KeySpecs you read from ctx.options.
        }
-       // list()/read_entry(): implement when the index parse factors out
-       // cleanly; the default is an honest Unsupported.
+       // open(): the browsing path for embedded UIs — parse the index once
+       // into an OpenArchive (OpenArchiveBuilder; decoders are closures
+       // capturing the parsed state via Arc). Implement it as the single
+       // real path and delegate list()/read_entry() to it when the index
+       // parse factors out cleanly; defaults are honest Unsupported.
    }
    ```
 

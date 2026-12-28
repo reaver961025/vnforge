@@ -11,12 +11,14 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use vnforge_core::{
-    write_entry, Capabilities, Detection, EngineAdapter, FileEntry, OpContext, ProgressEvent,
-    ProgressPhase, Result, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, FileEntry, OpContext, OpenArchive,
+    OpenArchiveBuilder, ProgressEvent, ProgressPhase, Result, TextEncoding, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 /// Every Ren'Py-built archive ships this key ("A fixed key minimizes
@@ -631,64 +633,70 @@ impl EngineAdapter for RenpyAdapter {
         Ok(report)
     }
 
-    fn list(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<FileEntry>> {
+    fn open(&self, input: &Path, _ctx: &OpContext) -> Result<OpenArchive> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (_off, _key, index) = parse_rpa(data.clone())?;
+        let shared: Arc<(Vec<u8>, RpaIndex)> = Arc::new((data, index));
+        let mut builder = OpenArchiveBuilder::new("renpy", input);
         // One FileEntry per index name. RPA stores no sizes: stored_size is
         // the summed on-disk segment lengths and uncompressed_size is what
         // unpack writes (segments plus the pickle prefixes); a name with
         // several tuples has its segments scattered (offset = first).
-        let mut out = Vec::with_capacity(index.len());
-        for (name, entries) in &index {
+        for (name, entries) in &shared.1 {
             let mut stored = 0u64;
             let mut written = 0u64;
             for e in entries {
                 stored += e.dlen.saturating_sub(e.prefix.len() as u64);
                 written += e.dlen;
             }
-            out.push(FileEntry {
+            let entry = FileEntry {
                 name: name.clone(),
                 offset: entries.first().map(|e| e.offset).unwrap_or(0),
                 stored_size: stored,
                 uncompressed_size: written,
+            };
+            let shared = Arc::clone(&shared);
+            let entries = entries.clone();
+            builder = builder.entry(entry, move || {
+                let mut bytes = Vec::new();
+                for e in entries.iter() {
+                    bytes.extend_from_slice(&e.prefix);
+                    let seg_len = e.dlen.saturating_sub(e.prefix.len() as u64) as usize;
+                    let start = e.offset as usize;
+                    let end = start
+                        .checked_add(seg_len)
+                        .ok_or_else(|| VnforgeError::engine("renpy", "entry length overflow"))?;
+                    let stored = shared.0.get(start..end).ok_or_else(|| {
+                        VnforgeError::parse(e.offset, "entry within file", "out of bounds")
+                    })?;
+                    bytes.extend_from_slice(stored);
+                }
+                Ok(bytes)
             });
         }
-        Ok(out)
+        builder.build()
     }
 
-    fn read_entry(&self, input: &Path, entry: &FileEntry, _ctx: &OpContext) -> Result<Vec<u8>> {
-        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let (_off, _key, index) = parse_rpa(data.clone())?;
-        let entries = index.get(&entry.name).ok_or_else(|| {
-            VnforgeError::engine(
-                "renpy",
-                format!("entry `{}` not found in the archive index", entry.name),
-            )
-        })?;
-        let mut bytes = Vec::new();
-        for e in entries.iter() {
-            bytes.extend_from_slice(&e.prefix);
-            let seg_len = e.dlen.saturating_sub(e.prefix.len() as u64) as usize;
-            let start = e.offset as usize;
-            let end = start
-                .checked_add(seg_len)
-                .ok_or_else(|| VnforgeError::engine("renpy", "entry length overflow"))?;
-            let stored = data.get(start..end).ok_or_else(|| {
-                VnforgeError::parse(e.offset, "entry within file", "out of bounds")
-            })?;
-            bytes.extend_from_slice(stored);
-        }
-        Ok(bytes)
+    fn list(&self, input: &Path, ctx: &OpContext) -> Result<Vec<FileEntry>> {
+        Ok(self.open(input, ctx)?.entries().to_vec())
     }
 
-    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
+    fn read_entry(&self, input: &Path, entry: &FileEntry, ctx: &OpContext) -> Result<Vec<u8>> {
+        self.open(input, ctx)?.read_by_name(&entry.name)
+    }
+
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (_off, _key, index) = parse_rpa(data.clone())?;
+        let scripts: Vec<(&String, &Vec<IndexEntry>)> = index
+            .iter()
+            .filter(|(name, _)| name.ends_with(".rpy"))
+            .collect();
+        let total = scripts.len();
         let mut out = Vec::new();
-        for (name, entries) in &index {
-            if !name.ends_with(".rpy") {
-                continue;
-            }
+        for (si, (name, entries)) in scripts.iter().enumerate() {
+            ctx.check_cancel()?;
             let mut bytes = Vec::new();
             for e in entries.iter() {
                 bytes.extend_from_slice(&e.prefix);
@@ -711,6 +719,12 @@ impl EngineAdapter for RenpyAdapter {
                     });
                 }
             }
+            ctx.emit(ProgressEvent {
+                phase: ProgressPhase::ExtractText,
+                current: si + 1,
+                total,
+                entry: Some(name.to_string()),
+            });
         }
         Ok(out)
     }
@@ -821,6 +835,51 @@ mod tests {
             let on_disk = std::fs::read(dir.path().join(&e.name)).unwrap();
             assert_eq!(bytes, on_disk, "read_entry != unpack output for {}", e.name);
         }
+    }
+
+    #[test]
+    fn open_handle_browses_without_reparse() {
+        use vnforge_core::OpContext;
+        let ctx = OpContext::default();
+        let handle = RenpyAdapter.open(&fixture("renpy.rpa"), &ctx).unwrap();
+        assert_eq!(handle.len(), 2);
+        assert_eq!(
+            handle.entries().to_vec(),
+            RenpyAdapter.list(&fixture("renpy.rpa"), &ctx).unwrap()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        RenpyAdapter
+            .unpack(&fixture("renpy.rpa"), dir.path())
+            .unwrap();
+        for e in handle.entries() {
+            assert_eq!(
+                handle.read_by_name(&e.name).unwrap(),
+                std::fs::read(dir.path().join(&e.name)).unwrap(),
+                "handle read != unpack output for {}",
+                e.name
+            );
+        }
+        assert!(handle.read_entry(99).is_err());
+    }
+
+    #[test]
+    fn extract_text_emits_progress_per_script() {
+        use vnforge_core::{OpContext, ProgressPhase};
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let ctx = OpContext {
+            progress: Some(std::sync::Arc::new(move |ev| {
+                sink.lock().unwrap().push(ev);
+            })),
+            ..OpContext::default()
+        };
+        RenpyAdapter
+            .extract_text_with(&fixture("renpy.rpa"), &ctx)
+            .unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}"); // script.rpy only
+        assert_eq!(events[0].phase, ProgressPhase::ExtractText);
+        assert_eq!(events[0].entry.as_deref(), Some("script.rpy"));
     }
 
     #[test]

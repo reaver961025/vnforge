@@ -84,6 +84,13 @@ its context with `OpContext::ambient()`, which snapshots every
 typed `VnforgeError::MissingKey` (engine + variable + hint). On the CLI,
 `--key NAME=VALUE` (repeatable) overrides/adds to the environment.
 
+For embedded UIs, `EngineAdapter::open()` returns an `OpenArchive`
+handle: the index is parsed once and per-entry reads cost O(entry)
+instead of O(archive) — on a 300 MiB / 50-entry XP3, entry previews drop
+from ~62 ms to ~0.5 ms each (see `vnforge-engines/tests/perf_probe.rs`).
+Decoders are lazy, so protected archives can be *listed* without a key;
+reading a protected entry is what prompts for it.
+
 | Variable | Engine | What it unlocks |
 | --- | --- | --- |
 | `VNFORGE_NSCRYPTER_KEY` | NScripter | the NSA password (ASCII). Encrypted NSAs fail plain-index parse; the adapter retries through the GARbro `EncryptedViewStream` port (per-1 KiB-block RC4-style keystream, MD5‖SHA1-of-block-number HMAC-SHA512 key). Repack re-encrypts so the output stays valid for the same game. |
@@ -154,12 +161,13 @@ Plugins: static compilation with feature flags (`--features kirikiri,renpy`) for
 - **Path traversal**: `safe_entry_path` rejects `..`, absolute paths, Windows drive prefixes (`C:/…`) and control characters before any filesystem write (tested).
 - **Memory**: whole-file `Vec<u8>` for the MVP — documented trade-off; mmap/streaming is future work. The 200 MB/3 s performance target is untested (no such fixture ships here); rayon is in place where parallelizable.
 - **Errors**: every parse failure carries `{expected, found, offset}`; corrupt inputs produce typed errors, never panics (tested `corrupt_magic_errors_with_offset`).
+- **Embedded-API readiness** (the upcoming GUI consumes exactly this): `OpContext` (keys/progress/cancellation, `Send + Sync`), `capabilities()` introspection without a file, `OpenArchive` handles for O(entry) browsing, and a GUI end-to-end contract test (`vnforge-engines/tests/gui_workflow.rs`)
 
 ## Build & test
 
 ```bash
 cargo build --release
-cargo test          # 188 tests across core/engines/cli
+cargo test          # 200 tests across core/engines/cli
 ./target/release/vnforge --help
 ```
 

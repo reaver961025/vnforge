@@ -37,7 +37,9 @@ mod path_safety;
 mod registry;
 mod text;
 
-pub use archive::{write_entry, Archive, FileContents, FileEntry, UnpackReport};
+pub use archive::{
+    write_entry, Archive, FileContents, FileEntry, OpenArchive, OpenArchiveBuilder, UnpackReport,
+};
 pub use capabilities::{Capabilities, KeyFormat, KeySpec, Support};
 pub use detect::{probe_prefix, starts_with};
 pub use engine::{Detection, EngineAdapter, EngineId};

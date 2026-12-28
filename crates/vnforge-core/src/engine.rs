@@ -20,8 +20,8 @@
 use std::path::Path;
 
 use crate::{
-    Capabilities, FileEntry, OpContext, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    Capabilities, FileEntry, OpContext, OpenArchive, Result, TextEntry, TranslationMap,
+    UnpackReport, VnforgeError,
 };
 
 /// Unique engine identifier (e.g. `kirikiri`, `renpy`, `yu-ris`).
@@ -131,6 +131,21 @@ pub trait EngineAdapter: Send + Sync {
         Err(VnforgeError::Unsupported {
             engine: self.id(),
             op: "read_entry",
+        })
+    }
+
+    /// Open the archive once: parse the index and return a reusable
+    /// [`OpenArchive`] handle whose `read_entry` costs O(entry) instead
+    /// of O(archive) per call — the browsing path for embedded UIs.
+    /// Adapters implementing `list`/`read_entry` should implement this
+    /// as the single real path and delegate those to it.
+    ///
+    /// Honest default: `Unsupported` (same gap policy as `list`/
+    /// `read_entry`).
+    fn open(&self, _input: &Path, _ctx: &OpContext) -> Result<OpenArchive> {
+        Err(VnforgeError::Unsupported {
+            engine: self.id(),
+            op: "open",
         })
     }
 }
