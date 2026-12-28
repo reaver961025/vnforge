@@ -85,6 +85,32 @@ pub(crate) mod shsystem;
 pub mod siglus;
 #[cfg(feature = "wildbug")]
 pub mod wildbug;
+#[cfg(feature = "nekogamesdk")]
+pub mod nekogamesdk;
+#[cfg(feature = "lucasystem")]
+pub mod lucasystem;
+#[cfg(feature = "minori")]
+pub mod minori;
+#[cfg(feature = "minori")]
+#[path = "minori_crypto.rs"]
+pub(crate) mod minori_crypto;
+#[cfg(feature = "minori")]
+#[path = "minori_keys.rs"]
+pub(crate) mod minori_keys;
+#[cfg(feature = "circus")]
+pub mod circus;
+#[cfg(feature = "circus")]
+#[path = "circus_tables.rs"]
+pub(crate) mod circus_tables;
+#[cfg(feature = "innocentgrey")]
+pub mod innocentgrey;
+#[cfg(feature = "innocentgrey")]
+#[path = "innocentgrey_ops.rs"]
+pub(crate) mod innocentgrey_ops;
+#[cfg(feature = "lightvn")]
+pub mod lightvn;
+#[cfg(feature = "gxc")]
+pub mod gxc;
 
 use std::sync::Arc;
 
@@ -186,6 +212,33 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "lsb")]
     {
         builder = builder.register(Arc::new(lsb::LsbAdapter));
+    }
+    #[cfg(feature = "nekogamesdk")]
+    {
+        builder = builder.register(Arc::new(nekogamesdk::NekoGameSdkAdapter));
+    }
+    // Note: `lucasystem` is intentionally NOT registered — the LUCA PAK
+    // container is the same Key/PAK family as `keypak` (see the module
+    // docs and the cross-verification tests in `lucasystem.rs`).
+    #[cfg(feature = "minori")]
+    {
+        builder = builder.register(Arc::new(minori::MinoriAdapter));
+    }
+    #[cfg(feature = "circus")]
+    {
+        builder = builder.register(Arc::new(circus::CircusAdapter));
+    }
+    #[cfg(feature = "innocentgrey")]
+    {
+        builder = builder.register(Arc::new(innocentgrey::InnocentGreyAdapter));
+    }
+    #[cfg(feature = "lightvn")]
+    {
+        builder = builder.register(Arc::new(lightvn::LightVnAdapter));
+    }
+    #[cfg(feature = "gxc")]
+    {
+        builder = builder.register(Arc::new(gxc::GxcAdapter));
     }
     builder.build()
 }
