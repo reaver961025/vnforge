@@ -111,6 +111,24 @@ pub(crate) mod innocentgrey_ops;
 pub mod lightvn;
 #[cfg(feature = "gxc")]
 pub mod gxc;
+#[cfg(feature = "systemnnn")]
+pub mod systemnnn;
+#[cfg(feature = "minatosoft")]
+pub mod minatosoft;
+#[cfg(feature = "unisonshift")]
+pub mod unisonshift;
+#[cfg(feature = "tmrhiro")]
+pub mod tmrhiro;
+#[cfg(feature = "escude")]
+pub mod escude;
+#[cfg(feature = "propeller")]
+pub mod propeller;
+#[cfg(feature = "kaguya")]
+pub mod kaguya;
+#[cfg(feature = "whale")]
+pub mod whale;
+#[cfg(feature = "tactics")]
+pub mod tactics;
 
 use std::sync::Arc;
 
@@ -239,6 +257,42 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "gxc")]
     {
         builder = builder.register(Arc::new(gxc::GxcAdapter));
+    }
+    #[cfg(feature = "systemnnn")]
+    {
+        builder = builder.register(Arc::new(systemnnn::SystemNnnAdapter));
+    }
+    #[cfg(feature = "minatosoft")]
+    {
+        builder = builder.register(Arc::new(minatosoft::MinatosoftAdapter));
+    }
+    #[cfg(feature = "unisonshift")]
+    {
+        builder = builder.register(Arc::new(unisonshift::UnisonShiftAdapter));
+    }
+    #[cfg(feature = "tmrhiro")]
+    {
+        builder = builder.register(Arc::new(tmrhiro::TmrHiroAdapter));
+    }
+    #[cfg(feature = "escude")]
+    {
+        builder = builder.register(Arc::new(escude::EscudeAdapter));
+    }
+    #[cfg(feature = "propeller")]
+    {
+        builder = builder.register(Arc::new(propeller::PropellerAdapter));
+    }
+    #[cfg(feature = "kaguya")]
+    {
+        builder = builder.register(Arc::new(kaguya::KaguyaAdapter));
+    }
+    #[cfg(feature = "whale")]
+    {
+        builder = builder.register(Arc::new(whale::WhaleAdapter));
+    }
+    #[cfg(feature = "tactics")]
+    {
+        builder = builder.register(Arc::new(tactics::TacticsAdapter));
     }
     builder.build()
 }

@@ -11,7 +11,8 @@ authors.workspace = true
 [features]
 default = ["kirikiri", "renpy", "yuris", "nscripter", "artemis", "majiro", "buriko", "link6", "catsystem", "qlie",
     "bgi", "eushully", "malie", "liar", "ai6win", "alk", "edoire", "csystem", "eagls", "ail", "wildbug", "keypak", "livemaker", "reallive", "siglus", "ain", "lsb",
-    "nekogamesdk", "lucasystem", "minori", "circus", "innocentgrey", "lightvn", "gxc"]
+    "nekogamesdk", "lucasystem", "minori", "circus", "innocentgrey", "lightvn", "gxc",
+    "systemnnn", "minatosoft", "unisonshift", "tmrhiro", "escude", "propeller", "kaguya", "whale", "tactics"]
 kirikiri = []
 renpy = []
 yuris = []
@@ -46,6 +47,15 @@ circus = []
 innocentgrey = []
 lightvn = []
 gxc = []
+systemnnn = []
+minatosoft = []
+unisonshift = []
+tmrhiro = []
+escude = []
+propeller = []
+kaguya = []
+whale = []
+tactics = []
 
 [dependencies]
 vnforge-core = { path = "../vnforge-core" }
