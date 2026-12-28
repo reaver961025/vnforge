@@ -53,6 +53,8 @@ pub mod ain;
 pub mod alk;
 #[cfg(feature = "bgi")]
 pub mod bgi;
+#[cfg(feature = "edoire")]
+pub mod edoire;
 #[cfg(feature = "eushully")]
 pub mod eushully;
 #[cfg(feature = "keypak")]
@@ -145,6 +147,10 @@ pub fn default_registry() -> vnforge_core::Registry {
     #[cfg(feature = "alk")]
     {
         builder = builder.register(Arc::new(alk::AlkAdapter));
+        #[cfg(feature = "edoire")]
+        {
+            builder = builder.register(Arc::new(edoire::EdoireAdapter));
+        }
     }
     #[cfg(feature = "keypak")]
     {
