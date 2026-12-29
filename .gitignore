@@ -3,3 +3,6 @@ Cargo.lock.bak
 *.log
 .DS_Store
 tests/fixtures/out.json
+
+# crash dumps from local debugging (one 384 MB core once slipped into a merge)
+core

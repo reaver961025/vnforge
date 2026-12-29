@@ -33,8 +33,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> VnforgeError {
@@ -85,9 +85,11 @@ fn mpk_parse(data: &[u8]) -> Result<Mpk> {
         return Err(bad(4, "sane entry count", count.to_string()));
     }
     let end = table_offset
-        .checked_add(count.checked_mul(40).ok_or_else(|| {
-            VnforgeError::engine("propeller", "table size overflow")
-        })?)
+        .checked_add(
+            count
+                .checked_mul(40)
+                .ok_or_else(|| VnforgeError::engine("propeller", "table size overflow"))?,
+        )
         .ok_or_else(|| VnforgeError::engine("propeller", "table end overflow"))?;
     if end > data.len() {
         return Err(bad(0, "table within file", "truncated"));
@@ -127,13 +129,8 @@ fn mpk_parse(data: &[u8]) -> Result<Mpk> {
 }
 
 fn mpk_entry_bytes<'a>(data: &'a [u8], e: &MpkEntry) -> Result<&'a [u8]> {
-    data.get(e.offset as usize..e.offset as usize + e.size as usize).ok_or_else(|| {
-        bad(
-            e.offset as u64,
-            "entry within file bounds",
-            "out of range",
-        )
-    })
+    data.get(e.offset as usize..e.offset as usize + e.size as usize)
+        .ok_or_else(|| bad(e.offset as u64, "entry within file bounds", "out of range"))
 }
 
 // ===========================================================================
@@ -297,7 +294,9 @@ fn read_params(data: &[u8], pos: &mut usize, sig: &str, at: u64) -> Result<Vec<P
         let mut rep = 1usize;
         let mut t = chars[i];
         if t.is_ascii_digit() {
-            rep = t.to_digit(10).ok_or_else(|| bad(at, "digit", t.to_string()))? as usize;
+            rep = t
+                .to_digit(10)
+                .ok_or_else(|| bad(at, "digit", t.to_string()))? as usize;
             i += 1;
             if i >= chars.len() {
                 return Err(bad(at, "signature", "truncated"));
@@ -327,15 +326,19 @@ fn read_params(data: &[u8], pos: &mut usize, sig: &str, at: u64) -> Result<Vec<P
                     let len = le32(data, *pos)? as usize;
                     *pos += 4;
                     let start = *pos;
-                    let end = start
-                        .checked_add(len)
-                        .ok_or_else(|| VnforgeError::engine("propeller", "string length overflow"))?;
+                    let end = start.checked_add(len).ok_or_else(|| {
+                        VnforgeError::engine("propeller", "string length overflow")
+                    })?;
                     let bytes = data
                         .get(start..end)
                         .ok_or_else(|| bad(at, "string bytes", "EOF"))?
                         .to_vec();
                     *pos = end;
-                    params.push(if t == 'S' { Param::S(bytes) } else { Param::D(bytes) });
+                    params.push(if t == 'S' {
+                        Param::S(bytes)
+                    } else {
+                        Param::D(bytes)
+                    });
                 }
                 _ => return Err(bad(at, "known signature char", t.to_string())),
             }
@@ -374,11 +377,7 @@ fn parse_msc(data: &[u8]) -> Result<Msc> {
             }
             let key = le32(data, pos + 1)?;
             let p = le32(data, pos + 5)?;
-            labels.push(Label {
-                dir,
-                key,
-                pos: p,
-            });
+            labels.push(Label { dir, key, pos: p });
             pos += 9;
         }
     }
@@ -416,10 +415,7 @@ fn parse_msc(data: &[u8]) -> Result<Msc> {
         });
     }
     let _ = script_start;
-    Ok(Msc {
-        labels,
-        opcodes,
-    })
+    Ok(Msc { labels, opcodes })
 }
 
 fn emit_param(out: &mut Vec<u8>, p: &Param) {
@@ -478,14 +474,16 @@ fn mgr_decompress(input: &[u8], size_uncompressed: usize) -> Result<Vec<u8>> {
             if length == 0b111 {
                 length += *input
                     .get(i)
-                    .ok_or_else(|| bad(i as u64, "length byte", "EOF"))? as usize;
+                    .ok_or_else(|| bad(i as u64, "length byte", "EOF"))?
+                    as usize;
                 i += 1;
             }
             length += 2;
             let look_behind = (((c & 0x1F) as usize) << 8)
                 + *input
                     .get(i)
-                    .ok_or_else(|| bad(i as u64, "look-behind byte", "EOF"))? as usize
+                    .ok_or_else(|| bad(i as u64, "look-behind byte", "EOF"))?
+                    as usize
                 + 1;
             i += 1;
             if look_behind > output.len() {
@@ -595,6 +593,10 @@ impl EngineAdapter for PropellerAdapter {
         "propeller"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         if let Ok(data) = std::fs::read(path) {
             if let Some(kind) = sniff(&data) {
@@ -620,7 +622,12 @@ impl EngineAdapter for PropellerAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         match sniff(&data) {
             Some(Kind::Mpk) => {
@@ -687,7 +694,7 @@ impl EngineAdapter for PropellerAdapter {
         }
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let mut out = Vec::new();
         match sniff(&data) {
@@ -734,7 +741,13 @@ impl EngineAdapter for PropellerAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -767,7 +780,11 @@ impl EngineAdapter for PropellerAdapter {
                             let rebuilt = rebuild_msc(&msc, &|seq, _orig| {
                                 translations.get(&msc_id(&e.name, seq)).cloned()
                             });
-                            if rebuilt == bytes { bytes } else { rebuilt }
+                            if rebuilt == bytes {
+                                bytes
+                            } else {
+                                rebuilt
+                            }
                         } else {
                             bytes
                         };
@@ -832,10 +849,7 @@ impl EngineAdapter for PropellerAdapter {
 }
 
 /// Rebuild with translations applied to D params (keyed by opcode seq).
-fn rebuild_msc(
-    msc: &Msc,
-    translate: &dyn Fn(usize, &str) -> Option<String>,
-) -> Vec<u8> {
+fn rebuild_msc(msc: &Msc, translate: &dyn Fn(usize, &str) -> Option<String>) -> Vec<u8> {
     let mut opcode_stream = Vec::new();
     let mut new_pos: Vec<u32> = Vec::with_capacity(msc.opcodes.len());
     for (seq, op) in msc.opcodes.iter().enumerate() {
@@ -1008,7 +1022,9 @@ mod tests {
             .unwrap();
         let rebuilt = parse_msc(&std::fs::read(&out).unwrap()).unwrap();
         let dialogue: Vec<String> = msc_dialogue(&rebuilt).into_iter().map(|(_, t)| t).collect();
-        assert!(dialogue.iter().all(|t| t.starts_with("《") && t.ends_with("》")));
+        assert!(dialogue
+            .iter()
+            .all(|t| t.starts_with("《") && t.ends_with("》")));
         assert_eq!(dialogue.len(), entries.len());
     }
 

@@ -18,8 +18,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -91,7 +91,10 @@ fn parse_datu8(data: &[u8]) -> Result<Datu8> {
     }
     let mut fields = Vec::with_capacity(field_count);
     for i in 0..field_count {
-        fields.push(FieldType::from_id(le32(data, 4 + 4 * i)?, (4 + 4 * i) as u64)?);
+        fields.push(FieldType::from_id(
+            le32(data, 4 + 4 * i)?,
+            (4 + 4 * i) as u64,
+        )?);
     }
     let mut pos = 4 + 4 * field_count;
     let mut records = Vec::new();
@@ -126,9 +129,7 @@ fn parse_datu8(data: &[u8]) -> Result<Datu8> {
                     Value::Dword(i32::from_le_bytes(s.try_into().unwrap()))
                 }
                 FieldType::Byte => {
-                    let &b = data
-                        .get(pos)
-                        .ok_or_else(|| bad(pos as u64, "i8", "EOF"))?;
+                    let &b = data.get(pos).ok_or_else(|| bad(pos as u64, "i8", "EOF"))?;
                     pos += 1;
                     Value::Byte(b as i8)
                 }
@@ -193,6 +194,18 @@ impl EngineAdapter for NexasAdapter {
         "nexas"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial(
+                "UTF-8 string re-framing; lstring translations are a typed \
+Unsupported (the reference compiler has no lstring writer)",
+            ),
+            extract_text: Support::Full,
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         // No magic; require the .datu8 extension and a plausible type table.
         if path.extension().and_then(|e| e.to_str()) != Some("datu8") {
@@ -222,7 +235,12 @@ impl EngineAdapter for NexasAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let table = parse_datu8(&data)?;
         let mut dump = String::new();
@@ -244,7 +262,7 @@ impl EngineAdapter for NexasAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let table = parse_datu8(&data)?;
         let mut out = Vec::new();
@@ -262,7 +280,11 @@ impl EngineAdapter for NexasAdapter {
                     source: String::from_utf8_lossy(bytes).into_owned(),
                     context: Some(format!(
                         "record {r}, field {f} ({})",
-                        if matches!(value, Value::LStr(_)) { "lstring" } else { "string" }
+                        if matches!(value, Value::LStr(_)) {
+                            "lstring"
+                        } else {
+                            "string"
+                        }
                     )),
                     encoding: vnforge_core::TextEncoding::Utf8,
                 });
@@ -271,7 +293,13 @@ impl EngineAdapter for NexasAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -350,11 +378,17 @@ mod tests {
         // bad type id
         let mut bad_types = data.clone();
         bad_types[4..8].copy_from_slice(&99u32.to_le_bytes());
-        assert!(matches!(parse_datu8(&bad_types), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_datu8(&bad_types),
+            Err(VnforgeError::Parse { .. })
+        ));
         // truncated record
         let mut short = data.clone();
         short.truncate(short.len() - 3);
-        assert!(matches!(parse_datu8(&short), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_datu8(&short),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -367,9 +401,17 @@ mod tests {
     #[test]
     fn extract_text_finds_strings() {
         let entries = NexasAdapter.extract_text(&fixture("nexas.datu8")).unwrap();
-        let by_id = |id: &str| entries.iter().find(|e| e.id == id).map(|e| e.source.clone());
+        let by_id = |id: &str| {
+            entries
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.source.clone())
+        };
         assert_eq!(by_id("0:0").as_deref(), Some("第一章"));
-        assert_eq!(by_id("0:2").as_deref(), Some("これがNeXASのテストテキストです。"));
+        assert_eq!(
+            by_id("0:2").as_deref(),
+            Some("これがNeXASのテストテキストです。")
+        );
         assert_eq!(by_id("0:5").as_deref(), Some("ロング文字列１"));
         assert_eq!(entries[0].encoding, vnforge_core::TextEncoding::Utf8);
     }
@@ -393,7 +435,9 @@ mod tests {
             .repack(&fixture("nexas.datu8"), &map, &out2)
             .unwrap();
         let entries = NexasAdapter.extract_text(&out2).unwrap();
-        assert!(entries.iter().any(|e| e.source == "Texto traducido de NeXAS."));
+        assert!(entries
+            .iter()
+            .any(|e| e.source == "Texto traducido de NeXAS."));
         assert!(entries.iter().any(|e| e.source == "capítulo 2"));
         assert!(entries.iter().any(|e| e.source == "二行目のメッセージ。"));
         // lstring translations are typed-Unsupported

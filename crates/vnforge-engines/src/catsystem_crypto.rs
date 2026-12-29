@@ -212,16 +212,19 @@ pub fn decipher_name(name: &mut [u8], name_key: u32) {
     }
 }
 
-/// Read the per-game main key from `VNFORGE_CATSYSTEM_KEY` (hex u32).
-pub fn main_key_from_env() -> Result<u32> {
-    match std::env::var("VNFORGE_CATSYSTEM_KEY") {
-        Ok(v) => u32::from_str_radix(v.trim(), 16).map_err(|_| {
+/// Resolve the per-game main key from the already-looked-up
+/// `VNFORGE_CATSYSTEM_KEY` option value (hex u32). Pure — no environment
+/// access.
+pub fn main_key_from_option(value: Option<&str>) -> Result<u32> {
+    match value {
+        Some(v) => u32::from_str_radix(v.trim(), 16).map_err(|_| {
             VnforgeError::engine("catsystem", "VNFORGE_CATSYSTEM_KEY must be a hex u32")
         }),
-        Err(_) => Err(VnforgeError::engine(
+        None => Err(VnforgeError::missing_key(
             "catsystem",
-            "encrypted CatSystem2 archive: per-game main key required \
-             (set VNFORGE_CATSYSTEM_KEY to the hex u32 passphrase key)",
+            "VNFORGE_CATSYSTEM_KEY",
+            "encrypted CatSystem2 archive: the per-game hex u32 main key \
+             (name-cipher seed) is required",
         )),
     }
 }

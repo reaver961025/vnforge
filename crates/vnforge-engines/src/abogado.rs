@@ -23,8 +23,8 @@
 use std::path::{Path, PathBuf};
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -71,9 +71,10 @@ struct Pair {
     entries: Vec<DskEntry>,
 }
 
-/// Resolve the PFT index path: env override, else the sibling.
-fn resolve_pft(dsk: &Path) -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("VNFORGE_ABOGADO_INDEX") {
+/// Resolve the PFT index path: the `VNFORGE_ABOGADO_INDEX` option
+/// (already resolved from the OpContext), else the sibling.
+fn resolve_pft(dsk: &Path, override_path: Option<&str>) -> Result<PathBuf> {
+    if let Some(p) = override_path {
         let path = PathBuf::from(p);
         if path.is_file() {
             return Ok(path);
@@ -87,14 +88,16 @@ fn resolve_pft(dsk: &Path) -> Result<PathBuf> {
     if sibling.is_file() {
         return Ok(sibling);
     }
-    Err(VnforgeError::engine(
+    Err(VnforgeError::missing_key(
         "abogado",
-        "DSK archives need their sibling .pft index (or VNFORGE_ABOGADO_INDEX)",
+        "VNFORGE_ABOGADO_INDEX",
+        "DSK archives need their sibling .pft index (or an explicit path \
+         to the PFT)",
     ))
 }
 
-fn parse_pair(dsk_path: &Path, dsk: &[u8]) -> Result<Pair> {
-    let pft_path = resolve_pft(dsk_path)?;
+fn parse_pair(dsk_path: &Path, dsk: &[u8], index_override: Option<&str>) -> Result<Pair> {
+    let pft_path = resolve_pft(dsk_path, index_override)?;
     let pft = std::fs::read(&pft_path).map_err(|e| VnforgeError::io(&pft_path, e))?;
     if pft.len() < 10 {
         return Err(bad(0, "PFT header", "short file"));
@@ -146,11 +149,7 @@ fn parse_pair(dsk_path: &Path, dsk: &[u8]) -> Result<Pair> {
         if end > dsk.len() as u64 {
             return Err(bad(at as u64, "entry within DSK", "out of bounds"));
         }
-        entries.push(DskEntry {
-            name,
-            offset,
-            size,
-        });
+        entries.push(DskEntry { name, offset, size });
     }
     Ok(Pair {
         dsk: dsk.to_vec(),
@@ -255,7 +254,9 @@ fn looks_like_pft(path: &Path) -> Option<Detection> {
     Some(Detection::heuristic(
         "abogado",
         0.4,
-        vec![format!("PFT index structure (cluster {cluster_size}, {count} entries)")],
+        vec![format!(
+            "PFT index structure (cluster {cluster_size}, {count} entries)"
+        )],
     ))
 }
 
@@ -264,6 +265,20 @@ pub struct AbogadoAdapter;
 impl EngineAdapter for AbogadoAdapter {
     fn id(&self) -> vnforge_core::EngineId {
         "abogado"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("verbatim-only: GARbro CanWrite=false"),
+            extract_text: Support::Unsupported,
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_ABOGADO_INDEX",
+                description: "path to the .pft index, needed only when the \
+sibling .pft is absent",
+                format: KeyFormat::FilePath,
+            }],
+        }
     }
 
     fn probe(&self, path: &Path) -> Option<Detection> {
@@ -277,11 +292,7 @@ impl EngineAdapter for AbogadoAdapter {
             let pft = path.with_extension("pft");
             if pft.is_file() {
                 let probe = looks_like_pft(&pft)?;
-                return Some(Detection::heuristic(
-                    "abogado",
-                    0.4,
-                    probe.evidence,
-                ));
+                return Some(Detection::heuristic("abogado", 0.4, probe.evidence));
             }
             return None;
         }
@@ -314,7 +325,12 @@ impl EngineAdapter for AbogadoAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let ext = input
             .extension()
@@ -328,7 +344,7 @@ impl EngineAdapter for AbogadoAdapter {
                 input.with_extension("dsk")
             };
             let dsk = std::fs::read(&dsk_path).map_err(|e| VnforgeError::io(&dsk_path, e))?;
-            let pair = parse_pair(&dsk_path, &dsk)?;
+            let pair = parse_pair(&dsk_path, &dsk, ctx.options.get("VNFORGE_ABOGADO_INDEX"))?;
             let mut files = 0usize;
             let mut total_bytes = 0u64;
             for e in &pair.entries {
@@ -367,7 +383,7 @@ impl EngineAdapter for AbogadoAdapter {
         Err(bad(0, ".dsk/.pft/.pak", "unsupported extension"))
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, _input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         // The SCF scenario format has no public reference (GARbro maps the
         // extension but ships no reader).
         Err(VnforgeError::Unsupported {
@@ -376,7 +392,13 @@ impl EngineAdapter for AbogadoAdapter {
         })
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -411,7 +433,10 @@ mod tests {
         // SCENE basename -> .scf extension (GARbro ExtensionMap)
         assert_eq!(rep.entry_names[0], "scn001.scf");
         let scf = std::fs::read(dir.path().join("scn001.scf")).unwrap();
-        assert_eq!(scf, b"AbogadoPowers SCF scenario blob - free content".repeat(4));
+        assert_eq!(
+            scf,
+            b"AbogadoPowers SCF scenario blob - free content".repeat(4)
+        );
         // unpack routed through the PFT directly also works
         let dir2 = tempfile::tempdir().unwrap();
         let rep2 = AbogadoAdapter
@@ -455,7 +480,10 @@ mod tests {
         let pak = std::fs::read(fixture("abogado.pak")).unwrap();
         let mut bad_pak = pak.clone();
         bad_pak[2..4].copy_from_slice(&7i16.to_le_bytes());
-        assert!(matches!(parse_pak(&bad_pak), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_pak(&bad_pak),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     /// parse_pair with an explicit PFT buffer (test helper).

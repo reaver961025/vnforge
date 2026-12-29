@@ -89,11 +89,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.pak");
         KeyPakAdapter
-            .repack(
-                &fixture("lucasystem.pak"),
-                &BTreeMap::new(),
-                &out,
-            )
+            .repack(&fixture("lucasystem.pak"), &BTreeMap::new(), &out)
             .unwrap();
         assert_eq!(
             std::fs::read(fixture("lucasystem.pak")).unwrap(),
@@ -107,8 +103,7 @@ mod tests {
         // (LuckSystem pak.go): 40-byte header, names flag bit 9,
         // block-unit first offset equal to full_header_size/block_size.
         let data = std::fs::read(fixture("lucasystem.pak")).unwrap();
-        let le32 =
-            |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        let le32 = |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
         let header_size = le32(0) as usize;
         let count = le32(4) as usize;
         let block = le32(0xC) as usize;

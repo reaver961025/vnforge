@@ -34,8 +34,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -888,6 +888,15 @@ impl EngineAdapter for QlieAdapter {
         "qlie"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("verbatim-only: no rebuild writer (GARbro CanWrite=false)"),
+            extract_text: Support::Partial("plain .txt/.s only"),
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 16);
         // Footer check requires tail bytes; probe reads the prefix only, so
@@ -908,7 +917,12 @@ impl EngineAdapter for QlieAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let mut arc = parse_qlie(&data)?;
         // 3.x: the pack_keyfile entry (name contains "pack_keyfile") is
@@ -940,7 +954,7 @@ impl EngineAdapter for QlieAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let mut arc = parse_qlie(&data)?;
         if arc.enc == EncVersion::V31 && arc.decrypt_buf.is_none() {
@@ -956,7 +970,13 @@ impl EngineAdapter for QlieAdapter {
         text_entries(&data, &arc)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         // QLIE repack would need to re-encrypt names and data and rewrite the
         // footer index; GARbro marks CanWrite=false for this format. We keep
         // the archive contract: verbatim copy for empty maps, typed error

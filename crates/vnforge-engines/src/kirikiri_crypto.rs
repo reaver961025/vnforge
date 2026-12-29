@@ -721,20 +721,22 @@ pub(crate) fn scheme_is_supported(scheme: &str) -> bool {
     }
 }
 
-/// Read the scheme from `VNFORGE_KIRIKIRI_CRYPT`.
-pub(crate) fn scheme_from_env() -> Option<String> {
-    std::env::var("VNFORGE_KIRIKIRI_CRYPT")
-        .ok()
+/// Resolve the scheme from the already-looked-up `VNFORGE_KIRIKIRI_CRYPT`
+/// option value (empty/absent → None). Pure — no environment access.
+pub(crate) fn scheme_from_option(value: Option<&str>) -> Option<String> {
+    value
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())
 }
 
 /// Typed error for protected entries without a configured scheme.
 pub(crate) fn missing_scheme_error() -> VnforgeError {
-    VnforgeError::engine(
+    VnforgeError::missing_key(
         "kirikiri",
-        "encrypted XP3 entries (protect flag) need a per-game scheme: \
-         set VNFORGE_KIRIKIRI_CRYPT (see README for the scheme list)",
+        "VNFORGE_KIRIKIRI_CRYPT",
+        "encrypted XP3 entries (protect flag) need a per-game scheme \
+         (plain name, `name@Title` or `name:params`; see README for the \
+         scheme list)",
     )
 }
 

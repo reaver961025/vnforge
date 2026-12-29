@@ -45,6 +45,8 @@ pub mod renpy;
 #[cfg(feature = "yuris")]
 pub mod yuris;
 
+#[cfg(feature = "abogado")]
+pub mod abogado;
 #[cfg(feature = "ai6win")]
 pub mod ai6win;
 #[cfg(feature = "ail")]
@@ -55,18 +57,48 @@ pub mod ain;
 pub mod alk;
 #[cfg(feature = "bgi")]
 pub mod bgi;
+#[cfg(feature = "circus")]
+pub mod circus;
+#[cfg(feature = "circus")]
+#[path = "circus_tables.rs"]
+pub(crate) mod circus_tables;
 #[cfg(feature = "csystem")]
 pub mod csystem;
+#[cfg(feature = "ddsystem")]
+pub mod ddsystem;
+#[cfg(feature = "debonosu")]
+pub mod debonosu;
 #[cfg(feature = "eagls")]
 pub mod eagls;
 #[cfg(feature = "edoire")]
 pub mod edoire;
+#[cfg(feature = "escude")]
+pub mod escude;
 #[cfg(feature = "eushully")]
 pub mod eushully;
+#[cfg(feature = "familyadv")]
+pub mod familyadv;
+#[cfg(feature = "famouswriter")]
+pub mod famouswriter;
+#[cfg(feature = "fvp")]
+pub mod fvp;
+#[cfg(feature = "gxc")]
+pub mod gxc;
+#[cfg(feature = "ikura")]
+pub mod ikura;
+#[cfg(feature = "innocentgrey")]
+pub mod innocentgrey;
+#[cfg(feature = "innocentgrey")]
+#[path = "innocentgrey_ops.rs"]
+pub(crate) mod innocentgrey_ops;
+#[cfg(feature = "kaguya")]
+pub mod kaguya;
 #[cfg(feature = "keypak")]
 pub mod keypak;
 #[cfg(feature = "liar")]
 pub mod liar;
+#[cfg(feature = "lightvn")]
+pub mod lightvn;
 #[cfg(feature = "livemaker")]
 pub mod livemaker;
 #[cfg(any(feature = "livemaker", feature = "lsb"))]
@@ -74,21 +106,14 @@ pub mod livemaker;
 pub(crate) mod livemaker_scramble;
 #[cfg(feature = "lsb")]
 pub mod lsb;
-#[cfg(feature = "malie")]
-pub mod malie;
-#[cfg(feature = "reallive")]
-pub mod reallive;
-#[cfg(feature = "csystem")]
-#[path = "shsystem.rs"]
-pub(crate) mod shsystem;
-#[cfg(feature = "siglus")]
-pub mod siglus;
-#[cfg(feature = "wildbug")]
-pub mod wildbug;
-#[cfg(feature = "nekogamesdk")]
-pub mod nekogamesdk;
 #[cfg(feature = "lucasystem")]
 pub mod lucasystem;
+#[cfg(feature = "malie")]
+pub mod malie;
+#[cfg(feature = "marble")]
+pub mod marble;
+#[cfg(feature = "minatosoft")]
+pub mod minatosoft;
 #[cfg(feature = "minori")]
 pub mod minori;
 #[cfg(feature = "minori")]
@@ -97,62 +122,37 @@ pub(crate) mod minori_crypto;
 #[cfg(feature = "minori")]
 #[path = "minori_keys.rs"]
 pub(crate) mod minori_keys;
-#[cfg(feature = "circus")]
-pub mod circus;
-#[cfg(feature = "circus")]
-#[path = "circus_tables.rs"]
-pub(crate) mod circus_tables;
-#[cfg(feature = "innocentgrey")]
-pub mod innocentgrey;
-#[cfg(feature = "innocentgrey")]
-#[path = "innocentgrey_ops.rs"]
-pub(crate) mod innocentgrey_ops;
-#[cfg(feature = "lightvn")]
-pub mod lightvn;
-#[cfg(feature = "gxc")]
-pub mod gxc;
-#[cfg(feature = "systemnnn")]
-pub mod systemnnn;
-#[cfg(feature = "minatosoft")]
-pub mod minatosoft;
-#[cfg(feature = "unisonshift")]
-pub mod unisonshift;
-#[cfg(feature = "tmrhiro")]
-pub mod tmrhiro;
-#[cfg(feature = "escude")]
-pub mod escude;
+#[cfg(feature = "nekogamesdk")]
+pub mod nekogamesdk;
+#[cfg(feature = "nexas")]
+pub mod nexas;
+#[cfg(feature = "pjadv")]
+pub mod pjadv;
 #[cfg(feature = "propeller")]
 pub mod propeller;
-#[cfg(feature = "kaguya")]
-pub mod kaguya;
-#[cfg(feature = "whale")]
-pub mod whale;
+#[cfg(feature = "reallive")]
+pub mod reallive;
+#[cfg(feature = "csystem")]
+#[path = "shsystem.rs"]
+pub(crate) mod shsystem;
+#[cfg(feature = "siglus")]
+pub mod siglus;
+#[cfg(feature = "systemnnn")]
+pub mod systemnnn;
 #[cfg(feature = "tactics")]
 pub mod tactics;
 #[cfg(feature = "tanuki")]
 pub mod tanuki;
-#[cfg(feature = "marble")]
-pub mod marble;
-#[cfg(feature = "pjadv")]
-pub mod pjadv;
-#[cfg(feature = "fvp")]
-pub mod fvp;
+#[cfg(feature = "tmrhiro")]
+pub mod tmrhiro;
+#[cfg(feature = "unisonshift")]
+pub mod unisonshift;
 #[cfg(feature = "valkyria")]
 pub mod valkyria;
-#[cfg(feature = "ddsystem")]
-pub mod ddsystem;
-#[cfg(feature = "familyadv")]
-pub mod familyadv;
-#[cfg(feature = "debonosu")]
-pub mod debonosu;
-#[cfg(feature = "nexas")]
-pub mod nexas;
-#[cfg(feature = "famouswriter")]
-pub mod famouswriter;
-#[cfg(feature = "abogado")]
-pub mod abogado;
-#[cfg(feature = "ikura")]
-pub mod ikura;
+#[cfg(feature = "whale")]
+pub mod whale;
+#[cfg(feature = "wildbug")]
+pub mod wildbug;
 
 use std::sync::Arc;
 
@@ -366,5 +366,87 @@ pub fn default_registry() -> vnforge_core::Registry {
     {
         builder = builder.register(Arc::new(ikura::IkuraAdapter));
     }
+    // The tier2 adapters that shipped with module tests + fixtures but no
+    // registration (a tier2 commit oversight) — registered on the
+    // opcontext-api branch and kept in the merge; the registry tests below
+    // confirm no detection regressions.
+    #[cfg(feature = "csystem")]
+    {
+        builder = builder.register(Arc::new(csystem::CsystemAdapter));
+    }
+    #[cfg(feature = "eagls")]
+    {
+        builder = builder.register(Arc::new(eagls::EaglsAdapter));
+    }
+    #[cfg(feature = "ail")]
+    {
+        builder = builder.register(Arc::new(ail::AilAdapter));
+    }
+    #[cfg(feature = "wildbug")]
+    {
+        builder = builder.register(Arc::new(wildbug::WildbugAdapter));
+    }
     builder.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every feature-enabled adapter must end up in the registry: the
+    /// tier2 csystem/eagls/ail/wildbug modules once shipped unregistered
+    /// by mistake, which silently made `vnforge detect` useless for them.
+    /// 54 = the pre-merge registrations on main (50) + those four;
+    /// `lucasystem` stays intentionally unregistered (Key/PAK family
+    /// overlap with `keypak`, see its module docs).
+    #[test]
+    fn default_registry_registers_every_adapter() {
+        let reg = default_registry();
+        let ids = reg.engine_ids();
+        assert_eq!(ids.len(), 54, "registry contents: {ids:?}");
+        for id in ["csystem", "eagls", "ail", "wildbug"] {
+            assert!(ids.contains(&id), "missing {id}: {ids:?}");
+        }
+        assert!(!ids.contains(&"lucasystem"), "documented non-registration");
+    }
+
+    /// No detection regressions from the newly registered adapters: each
+    /// one still claims its own fixture unambiguously through the full
+    /// registry probe cascade.
+    ///
+    /// MERGE FINDING — `ail.dat` is excluded from the cascade cases: after
+    /// merging main's adapters, `tactics` structurally validates the tiny
+    /// 94-byte fixture (its i32 virtual-code walk succeeds on those bytes)
+    /// at 0.45 and legitimately outranks `ail`'s extension-only 0.15. Not
+    /// forced: detection tuning of either adapter is a follow-up decision
+    /// (the honest fix is `ail` probing structurally like `unpack` parses,
+    /// which would turn real AIL archives into a documented
+    /// AmbiguousDetection the user resolves with `--engine`). Until then
+    /// the registered `ail` adapter stays reachable exactly as designed:
+    /// through `--engine ail`.
+    #[test]
+    fn newly_registered_adapters_detect_their_fixtures() {
+        let reg = default_registry();
+        let fixture = |name: &str| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures")
+                .join(name)
+        };
+        let cases = [
+            ("Arc01.dat", "csystem"),
+            ("game.idx", "eagls"),
+            ("wildbug.wbp", "wildbug"),
+        ];
+        for (file, engine) in cases {
+            let det = reg
+                .detect(&fixture(file))
+                .unwrap_or_else(|e| panic!("detect({file}): {e}"));
+            assert_eq!(det.engine, engine, "{file}: {det:?}");
+        }
+        // ail: registered and resolvable via the forced-engine path.
+        let adapter = reg
+            .resolve(&fixture("ail.dat"), Some("ail"))
+            .unwrap_or_else(|e| panic!("resolve(ail.dat, --engine ail): {e}"));
+        assert_eq!(adapter.id(), "ail");
+    }
 }

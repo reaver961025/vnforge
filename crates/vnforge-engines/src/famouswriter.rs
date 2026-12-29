@@ -38,8 +38,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -60,12 +60,11 @@ fn le16(b: &[u8], off: usize) -> Result<u16> {
 }
 
 const DEFAULT_KEY: [u8; 16] = [
-    0xC9, 0x5D, 0x55, 0x36, 0x9C, 0x6D, 0x5E, 0x55, 0x23, 0x9C, 0x6E, 0xA0, 0xA1, 0x24, 0x12,
-    0xA6,
+    0xC9, 0x5D, 0x55, 0x36, 0x9C, 0x6D, 0x5E, 0x55, 0x23, 0x9C, 0x6E, 0xA0, 0xA1, 0x24, 0x12, 0xA6,
 ];
 
-fn arc_key() -> [u8; 16] {
-    if let Ok(hex) = std::env::var("VNFORGE_FAMOUSWRITER_KEY") {
+fn arc_key(value: Option<&str>) -> [u8; 16] {
+    if let Some(hex) = value {
         if hex.len() == 32 {
             if let Some(bytes) = (0..16)
                 .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok())
@@ -97,7 +96,11 @@ fn parse_arc(data: &[u8]) -> Result<Vec<FwdEntry>> {
     }
     let count = le32(data, data.len() - 9)? as usize;
     if count == 0 || count > 100_000 {
-        return Err(bad((data.len() - 9) as u64, "sane entry count", &count.to_string()));
+        return Err(bad(
+            (data.len() - 9) as u64,
+            "sane entry count",
+            &count.to_string(),
+        ));
     }
     let totalsize = le32(data, data.len() - 5)? as usize;
     if totalsize != data.len().checked_sub(count * 4 + 9).unwrap_or(usize::MAX) {
@@ -109,7 +112,11 @@ fn parse_arc(data: &[u8]) -> Result<Vec<FwdEntry>> {
     }
     let table_base = data.len() - 9 - 4 * count;
     if table_base < 24 {
-        return Err(bad(table_base as u64, "offset table after the header", "overlap"));
+        return Err(bad(
+            table_base as u64,
+            "offset table after the header",
+            "overlap",
+        ));
     }
     // The table is stored in reverse: entry i is at table_base + 4*(count-1-i).
     let mut entries = Vec::with_capacity(count);
@@ -147,18 +154,17 @@ fn arc_entry_name(stem: &str, index: usize) -> String {
 /// parse.cpp's "unknown" opcode group: INFO (option u32 + key u8) followed
 /// by max(key, 1) bytes XOR key.
 const UNKNOWN_INFO_OPS: [u16; 125] = [
-    0x1018, 0x1019, 0x1100, 0x1110, 0x1140, 0x1160, 0x1880, 0x1881, 0x188E, 0x188F, 0x1890,
-    0x18A0, 0x2001, 0x2100, 0x2112, 0x2113, 0x2800, 0x390F, 0x3918, 0x3919, 0x3998, 0x3999,
-    0x39C0, 0x39C1, 0x39C2, 0x39C3, 0x39C5, 0x39C6, 0x39C7, 0x39C8, 0x39D0, 0x39D1, 0x39D2,
-    0x39D3, 0x4000, 0x4080, 0x4100, 0x4800, 0x7020, 0x7021, 0x7022, 0x7120, 0x7121, 0x7122,
-    0x7700, 0x7701, 0x7702, 0x7710, 0x7711, 0x7720, 0x7721, 0x8000, 0x8010, 0x8011, 0x8012,
-    0x8018, 0x8019, 0x811B, 0x818F, 0x81C0, 0x81C1, 0x81C2, 0x81C5, 0x81C6, 0x81C7, 0x81C8,
-    0x81D0, 0x81D1, 0x81D2, 0x81D3, 0x8210, 0x8310, 0x8312, 0x8313, 0x8314, 0x831F, 0x8320,
-    0x8321, 0x8322, 0x8328, 0x8329, 0x832F, 0x9000, 0x9101, 0x9102, 0x9800, 0x9810, 0xA102,
-    0xA103, 0xA108, 0xA10A, 0xA118, 0xA119, 0xA18F, 0xA1C0, 0xA1C1, 0xA1C2, 0xA1C3, 0xA1C4,
-    0xA1C5, 0xA1C6, 0xA1C7, 0xA1C8, 0xA1D0, 0xA1D1, 0xA1D2, 0xA1D3, 0xA218, 0xA219, 0xA2C0,
-    0xA2C6, 0xA2D0, 0xA2D1, 0xA2D2, 0xA2D3, 0xA600, 0xA680, 0xA681, 0xA682, 0xA683, 0xAF11,
-    0xAF12, 0xAF20, 0xA7C1, 0xA7C8,
+    0x1018, 0x1019, 0x1100, 0x1110, 0x1140, 0x1160, 0x1880, 0x1881, 0x188E, 0x188F, 0x1890, 0x18A0,
+    0x2001, 0x2100, 0x2112, 0x2113, 0x2800, 0x390F, 0x3918, 0x3919, 0x3998, 0x3999, 0x39C0, 0x39C1,
+    0x39C2, 0x39C3, 0x39C5, 0x39C6, 0x39C7, 0x39C8, 0x39D0, 0x39D1, 0x39D2, 0x39D3, 0x4000, 0x4080,
+    0x4100, 0x4800, 0x7020, 0x7021, 0x7022, 0x7120, 0x7121, 0x7122, 0x7700, 0x7701, 0x7702, 0x7710,
+    0x7711, 0x7720, 0x7721, 0x8000, 0x8010, 0x8011, 0x8012, 0x8018, 0x8019, 0x811B, 0x818F, 0x81C0,
+    0x81C1, 0x81C2, 0x81C5, 0x81C6, 0x81C7, 0x81C8, 0x81D0, 0x81D1, 0x81D2, 0x81D3, 0x8210, 0x8310,
+    0x8312, 0x8313, 0x8314, 0x831F, 0x8320, 0x8321, 0x8322, 0x8328, 0x8329, 0x832F, 0x9000, 0x9101,
+    0x9102, 0x9800, 0x9810, 0xA102, 0xA103, 0xA108, 0xA10A, 0xA118, 0xA119, 0xA18F, 0xA1C0, 0xA1C1,
+    0xA1C2, 0xA1C3, 0xA1C4, 0xA1C5, 0xA1C6, 0xA1C7, 0xA1C8, 0xA1D0, 0xA1D1, 0xA1D2, 0xA1D3, 0xA218,
+    0xA219, 0xA2C0, 0xA2C6, 0xA2D0, 0xA2D1, 0xA2D2, 0xA2D3, 0xA600, 0xA680, 0xA681, 0xA682, 0xA683,
+    0xAF11, 0xAF12, 0xAF20, 0xA7C1, 0xA7C8,
 ];
 
 /// The src.fwd offset table: from byte 32, (0, offset) u32 pairs ending
@@ -177,7 +183,11 @@ fn parse_src_table(data: &[u8]) -> Result<Vec<u64>> {
             break;
         }
         if a != 0 {
-            return Err(bad(pos as u64, "offset table pair (0, offset)", &a.to_string()));
+            return Err(bad(
+                pos as u64,
+                "offset table pair (0, offset)",
+                &a.to_string(),
+            ));
         }
         if b < pos as u32 || b as usize >= data.len() {
             return Err(bad(pos as u64, "offset within file", &b.to_string()));
@@ -279,8 +289,14 @@ fn walk_src(data: &[u8], from: usize, base: u64, strings: &mut Vec<FwdString>) -
                     l as usize
                 } else if tag == 0x89 {
                     // parse.cpp ciphers the u16 with the same key
-                    let lo = (*data.get(pos).ok_or_else(|| bad(pos as u64, "length u16", "EOF"))?) ^ key;
-                    let hi = (*data.get(pos + 1).ok_or_else(|| bad(pos as u64, "length u16", "EOF"))?) ^ key;
+                    let lo = (*data
+                        .get(pos)
+                        .ok_or_else(|| bad(pos as u64, "length u16", "EOF"))?)
+                        ^ key;
+                    let hi = (*data
+                        .get(pos + 1)
+                        .ok_or_else(|| bad(pos as u64, "length u16", "EOF"))?)
+                        ^ key;
                     pos += 2;
                     ((hi as usize) << 8) | lo as usize
                 } else {
@@ -398,6 +414,22 @@ impl EngineAdapter for FamousWriterAdapter {
         "famouswriter"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial(
+                "arc rebuild (byte-identical empty); src same-size splices only",
+            ),
+            extract_text: Support::Full,
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_FAMOUSWRITER_KEY",
+                description: "32-hex-char (16-byte) XOR key override for \
+arc.fwd; the embedded default key covers the reference game",
+                format: KeyFormat::HexBytes,
+            }],
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
         if head.as_slice() == b"FmWrARCD" {
@@ -414,15 +446,17 @@ impl EngineAdapter for FamousWriterAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if data.starts_with(b"FmWrARCD") {
             let entries = parse_arc(&data)?;
-            let stem = input
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("arc");
-            let key = arc_key();
+            let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("arc");
+            let key = arc_key(ctx.options.get("VNFORGE_FAMOUSWRITER_KEY"));
             let mut files = 0usize;
             let mut total_bytes = 0u64;
             let mut names = Vec::new();
@@ -462,7 +496,7 @@ impl EngineAdapter for FamousWriterAdapter {
         }
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if !data.starts_with(b"FmWrSRCD") {
             // arc.fwd entries are opaque blobs (the script layer is src.fwd)
@@ -499,7 +533,13 @@ impl EngineAdapter for FamousWriterAdapter {
             .collect())
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -566,7 +606,10 @@ impl EngineAdapter for FamousWriterAdapter {
                 }
                 let at = s.offset as usize;
                 if at + new_bytes.len() > out.len() {
-                    return Err(VnforgeError::engine("famouswriter", "string offset out of range"));
+                    return Err(VnforgeError::engine(
+                        "famouswriter",
+                        "string offset out of range",
+                    ));
                 }
                 for (i, b) in new_bytes.iter().enumerate() {
                     out[at + i] = b ^ s.key;
@@ -607,7 +650,10 @@ mod tests {
         assert_eq!(rep.files, 3);
         assert_eq!(rep.entry_names[0], "famouswriter#0000");
         let e0 = std::fs::read(dir.path().join("famouswriter#0000")).unwrap();
-        assert_eq!(e0, b"scripts/scenario blob - free content padding padding".repeat(2));
+        assert_eq!(
+            e0,
+            b"scripts/scenario blob - free content padding padding".repeat(2)
+        );
         let e3 = std::fs::read(dir.path().join("famouswriter#0003")).unwrap();
         assert_eq!(e3, b"tiny sound entry");
     }
@@ -617,11 +663,17 @@ mod tests {
         let data = std::fs::read(fixture("famouswriter.fwd")).unwrap();
         let mut bad_data = data.clone();
         bad_data[0] = b'X';
-        assert!(matches!(parse_arc(&bad_data), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_arc(&bad_data),
+            Err(VnforgeError::Parse { .. })
+        ));
         // totalsize mismatch
         let mut bad_total = data.clone();
         bad_total[data.len() - 5..data.len() - 1].copy_from_slice(&1u32.to_le_bytes());
-        assert!(matches!(parse_arc(&bad_total), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_arc(&bad_total),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -636,7 +688,9 @@ mod tests {
 
     #[test]
     fn extract_text_finds_dialogue() {
-        let entries = FamousWriterAdapter.extract_text(&fixture("src.fwd")).unwrap();
+        let entries = FamousWriterAdapter
+            .extract_text(&fixture("src.fwd"))
+            .unwrap();
         let texts: Vec<&str> = entries.iter().map(|e| e.source.as_str()).collect();
         assert!(texts.contains(&"学園ハンサムもどき"), "{texts:?}");
         assert!(texts.contains(&"テスト作者"));
@@ -677,13 +731,15 @@ mod tests {
         let entries = parse_arc(&rebuilt).unwrap();
         assert_eq!(entries.len(), 4);
         assert_eq!(entries[2].size, 0); // folder marker preserved
-        // byte-identical when nothing changed (rebuild is deterministic)
+                                        // byte-identical when nothing changed (rebuild is deterministic)
         assert_eq!(rebuilt, std::fs::read(fixture("famouswriter.fwd")).unwrap());
     }
 
     #[test]
     fn src_same_size_splice_works() {
-        let entries = FamousWriterAdapter.extract_text(&fixture("src.fwd")).unwrap();
+        let entries = FamousWriterAdapter
+            .extract_text(&fixture("src.fwd"))
+            .unwrap();
         let target = entries
             .iter()
             .find(|e| e.source == "これは")

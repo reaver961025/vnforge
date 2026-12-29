@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use vnforge_core::{
-    Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> VnforgeError {
@@ -254,7 +254,11 @@ fn parse_tactics(data: &[u8]) -> Result<VcScript> {
         }
         if op == TEXT_OPCODE {
             if msg_slots.len() != 4 {
-                return Err(bad(at as u64, "four string refs in a text opcode", "wrong count"));
+                return Err(bad(
+                    at as u64,
+                    "four string refs in a text opcode",
+                    "wrong count",
+                ));
             }
             messages.push([msg_slots[0], msg_slots[1], msg_slots[2], msg_slots[3]]);
         }
@@ -268,12 +272,20 @@ fn parse_tactics(data: &[u8]) -> Result<VcScript> {
     if code_size == data.len() && data.len() % 4 != 0 {
         // No pool marker and trailing bytes: the walk stopped at a partial
         // word — tolerate only a final 0xFFED-less file whose pool exists.
-        return Err(bad(data.len() as u64, "dword-aligned code region", "odd tail"));
+        return Err(bad(
+            data.len() as u64,
+            "dword-aligned code region",
+            "odd tail",
+        ));
     }
     if code_size < 4 {
         // An empty virtual-code region is not a script (this floor keeps
         // arbitrary text files out of the probe).
-        return Err(bad(0, "at least one virtual-code opcode", "empty code region"));
+        return Err(bad(
+            0,
+            "at least one virtual-code opcode",
+            "empty code region",
+        ));
     }
     Ok(VcScript {
         code_size,
@@ -301,6 +313,10 @@ pub struct TacticsAdapter;
 impl EngineAdapter for TacticsAdapter {
     fn id(&self) -> vnforge_core::EngineId {
         "tactics"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
     }
 
     fn probe(&self, path: &Path) -> Option<Detection> {
@@ -332,7 +348,12 @@ impl EngineAdapter for TacticsAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         // A VisualCode script is a single file; the reference's own flow is
         // extract-text/import-text, so unpack re-emits the script verbatim.
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
@@ -361,7 +382,7 @@ impl EngineAdapter for TacticsAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let vc = parse_tactics(&data)?;
         let mut out = Vec::new();
@@ -371,8 +392,7 @@ impl EngineAdapter for TacticsAdapter {
                 if idx != 0 && idx != 3 {
                     continue; // internal name / voice file stay internal
                 }
-                let Some(addr) = vc.refs.iter().find(|(s, _)| *s == slot).map(|(_, a)| *a)
-                else {
+                let Some(addr) = vc.refs.iter().find(|(s, _)| *s == slot).map(|(_, a)| *a) else {
                     return Err(VnforgeError::engine("tactics", "text ref missing"));
                 };
                 let text = read_pool_string(&data, addr)?;
@@ -394,7 +414,13 @@ impl EngineAdapter for TacticsAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -495,7 +521,13 @@ mod tests {
         std::fs::write(&scene, &data).unwrap();
         let err = TacticsAdapter.unpack(&scene, dir.path()).unwrap_err();
         assert!(
-            matches!(err, VnforgeError::Unsupported { engine: "tactics", .. }),
+            matches!(
+                err,
+                VnforgeError::Unsupported {
+                    engine: "tactics",
+                    ..
+                }
+            ),
             "{err}"
         );
     }

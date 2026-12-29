@@ -38,8 +38,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -108,11 +108,7 @@ fn parse_pak(data: &[u8]) -> Result<NekoArc> {
             break; // end-of-index marker
         }
         if name_len > 4096 || pos + name_len + 8 > end {
-            return Err(bad(
-                (pos - 4) as u64,
-                "name within index",
-                "out of bounds",
-            ));
+            return Err(bad((pos - 4) as u64, "name within index", "out of bounds"));
         }
         let name_bytes = data[pos..pos + name_len].to_vec();
         pos += name_len;
@@ -126,11 +122,7 @@ fn parse_pak(data: &[u8]) -> Result<NekoArc> {
         pos += 8;
         let end_off = offset as u64 + stored_len as u64;
         if end_off > data.len() as u64 {
-            return Err(bad(
-                (pos - 8) as u64,
-                "entry within file",
-                "out of bounds",
-            ));
+            return Err(bad((pos - 8) as u64, "entry within file", "out of bounds"));
         }
         entries.push(NekoEntry {
             name: name.into_owned(),
@@ -142,7 +134,10 @@ fn parse_pak(data: &[u8]) -> Result<NekoArc> {
     if entries.is_empty() {
         return Err(bad(4, "at least one entry", "empty index"));
     }
-    Ok(NekoArc { entries, index_size })
+    Ok(NekoArc {
+        entries,
+        index_size,
+    })
 }
 
 /// Decrypt the head and decompress the entry payload (zlib sniff with a
@@ -168,7 +163,13 @@ fn entry_bytes(data: &[u8], e: &NekoEntry) -> Result<Vec<u8>> {
         && (stream[0] == 0x78 || stream[0] == 0x58)
         && (((stream[0] as u32) << 8 | stream[1] as u32) % 31 == 0);
     let mut out = inflate_zlib_or_raw(stream, looks_zlib)
-        .or_else(|| if looks_zlib { inflate_zlib_or_raw(stream, false) } else { None })
+        .or_else(|| {
+            if looks_zlib {
+                inflate_zlib_or_raw(stream, false)
+            } else {
+                None
+            }
+        })
         .ok_or_else(|| bad(e.offset, "valid deflate stream", "corrupt data"))?;
     if out.len() as u32 != trailer {
         return Err(bad(
@@ -208,6 +209,18 @@ impl EngineAdapter for NekoGameSdkAdapter {
         "nekogamesdk"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Partial(
+                "documented limitation: NEKOSDK_ADVSCRIPT2 string-slot \
+semantics are unpublished",
+            ),
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 10);
         if head.as_slice() == SIGNATURE {
@@ -226,7 +239,12 @@ impl EngineAdapter for NekoGameSdkAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_pak(&data)?;
         let mut files = 0usize;
@@ -245,7 +263,7 @@ impl EngineAdapter for NekoGameSdkAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, _input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         // Scripts are NEKOSDK_ADVSCRIPT2 node graphs; the only public
         // description (mnakamura1337/engine_nekosdk kaitai spec) fixes a
         // node size but documents 33 string slots per node with no
@@ -257,7 +275,13 @@ impl EngineAdapter for NekoGameSdkAdapter {
         Ok(Vec::new())
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -294,8 +318,7 @@ impl EngineAdapter for NekoGameSdkAdapter {
             let hash = name_hash(&e.name_bytes);
             let fp = 0xE + fp; // field_pos is relative to the index region
             out[fp..fp + 4].copy_from_slice(&((running as u32) ^ hash).to_le_bytes());
-            out[fp + 4..fp + 8]
-                .copy_from_slice(&((blob.len() as u32) ^ hash).to_le_bytes());
+            out[fp + 4..fp + 8].copy_from_slice(&((blob.len() as u32) ^ hash).to_le_bytes());
             out.extend_from_slice(blob);
             running += blob.len() as u64;
         }

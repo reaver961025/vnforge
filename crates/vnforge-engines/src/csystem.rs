@@ -41,8 +41,8 @@
 use std::path::{Path, PathBuf};
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 use crate::shsystem::{self, ShsScript};
@@ -404,6 +404,15 @@ impl EngineAdapter for CsystemAdapter {
         "csystem"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("same-size text splices only"),
+            extract_text: Support::Full,
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         // The index .dat is BCD-headered (first byte 0xFF/0xNN^0x7F); use
         // the ArcNN.dat filename convention like the reference tool.
@@ -421,7 +430,12 @@ impl EngineAdapter for CsystemAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let index_data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let index = parse_index(&index_data)?;
         let content_paths = content_candidates(input)?;
@@ -458,7 +472,7 @@ impl EngineAdapter for CsystemAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let index_data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let index = parse_index(&index_data)?;
         let content_paths = content_candidates(input)?;
@@ -480,7 +494,13 @@ impl EngineAdapter for CsystemAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let index_data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &index_data).map_err(|e| VnforgeError::io(output, e))?;
@@ -588,6 +608,7 @@ fn parse_shs(payload: &[u8]) -> Result<ShsScript> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vnforge_core::TextEncoding;
 
     fn fixture_dir() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")

@@ -34,7 +34,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, UnpackReport,
+    VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -48,9 +49,24 @@ const INDEX_KEY: &[u8] = b"TLibArchiveData";
 // halves are loaded/stored as *little-endian* u32 pairs. S-boxes shared with
 // the catsystem module (standard constants).
 const P_INIT: [u32; 18] = [
-    0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344, 0xa409_3822, 0x299f_31d0,
-    0x082e_fa98, 0xec4e_6c89, 0x4528_21e6, 0x38d0_1377, 0xbe54_66cf, 0x34e9_0c6c,
-    0xc0ac_29b7, 0xc97c_50dd, 0x3f84_d5b5, 0xb547_0917, 0x9216_d5d9, 0x8979_fb1b,
+    0x243f_6a88,
+    0x85a3_08d3,
+    0x1319_8a2e,
+    0x0370_7344,
+    0xa409_3822,
+    0x299f_31d0,
+    0x082e_fa98,
+    0xec4e_6c89,
+    0x4528_21e6,
+    0x38d0_1377,
+    0xbe54_66cf,
+    0x34e9_0c6c,
+    0xc0ac_29b7,
+    0xc97c_50dd,
+    0x3f84_d5b5,
+    0xb547_0917,
+    0x9216_d5d9,
+    0x8979_fb1b,
 ];
 
 include!("blowfish_sboxes.rs");
@@ -252,7 +268,11 @@ fn parse_tac(data: &[u8]) -> Result<TacArc> {
         let idx = le32(&index, pos + 4)? as i64;
         pos += 8;
         let idx = if idx < 0 || idx as usize > count {
-            return Err(bad(pos as u64, "bucket index within entries", &idx.to_string()));
+            return Err(bad(
+                pos as u64,
+                "bucket index within entries",
+                &idx.to_string(),
+            ));
         } else {
             idx as usize
         };
@@ -274,11 +294,7 @@ fn parse_tac(data: &[u8]) -> Result<TacArc> {
         let size = le32(&index, pos + 20)? as u64;
         pos += 24;
         if packed_flag != 0 && packed_flag != 1 {
-            return Err(bad(
-                pos as u64,
-                "packed flag 0/1",
-                &packed_flag.to_string(),
-            ));
+            return Err(bad(pos as u64, "packed flag 0/1", &packed_flag.to_string()));
         }
         let abs = base_offset + offset;
         let end = abs
@@ -377,6 +393,15 @@ impl EngineAdapter for TanukiAdapter {
         "tanuki"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("verbatim-only: GARbro CanWrite=false"),
+            extract_text: Support::Unsupported,
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
         if head.starts_with(b"TArc") && (&head[4..8] == b"1.00" || &head[4..8] == b"1.10") {
@@ -397,7 +422,12 @@ impl EngineAdapter for TanukiAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_tac(&data)?;
         let mut files = 0usize;
@@ -417,7 +447,11 @@ impl EngineAdapter for TanukiAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<vnforge_core::TextEntry>> {
+    fn extract_text_with(
+        &self,
+        _input: &Path,
+        _ctx: &OpContext,
+    ) -> Result<Vec<vnforge_core::TextEntry>> {
         // No public reference documents the Tanuki script formats; GARbro
         // itself has no text layer for TAC. Documented limitation.
         Err(VnforgeError::Unsupported {
@@ -426,11 +460,12 @@ impl EngineAdapter for TanukiAdapter {
         })
     }
 
-    fn repack(
+    fn repack_with(
         &self,
         input: &Path,
         translations: &vnforge_core::TranslationMap,
         output: &Path,
+        _ctx: &OpContext,
     ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
@@ -489,7 +524,10 @@ mod tests {
         // wrong version string
         let mut bad_ver = data.clone();
         bad_ver[4..8].copy_from_slice(b"9.99");
-        assert!(matches!(parse_tac(&bad_ver), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_tac(&bad_ver),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -505,11 +543,21 @@ mod tests {
         let err = TanukiAdapter
             .extract_text(&fixture("tanuki.tac"))
             .unwrap_err();
-        assert!(matches!(err, VnforgeError::Unsupported { engine: "tanuki", .. }));
+        assert!(matches!(
+            err,
+            VnforgeError::Unsupported {
+                engine: "tanuki",
+                ..
+            }
+        ));
         let mut map = vnforge_core::TranslationMap::new();
         map.insert("x".to_string(), "y".to_string());
         let err = TanukiAdapter
-            .repack(&fixture("tanuki.tac"), &map, std::path::Path::new("/tmp/x.tac"))
+            .repack(
+                &fixture("tanuki.tac"),
+                &map,
+                std::path::Path::new("/tmp/x.tac"),
+            )
             .unwrap_err();
         assert!(matches!(err, VnforgeError::Unsupported { .. }));
     }
@@ -519,7 +567,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.tac");
         TanukiAdapter
-            .repack(&fixture("tanuki.tac"), &vnforge_core::TranslationMap::new(), &out)
+            .repack(
+                &fixture("tanuki.tac"),
+                &vnforge_core::TranslationMap::new(),
+                &out,
+            )
             .unwrap();
         assert_eq!(
             std::fs::read(fixture("tanuki.tac")).unwrap(),

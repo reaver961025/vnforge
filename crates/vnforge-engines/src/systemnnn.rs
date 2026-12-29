@@ -34,8 +34,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -90,7 +90,11 @@ struct Spt<'a> {
 /// Parse the *decoded* SPT into blocks. `data` must be the XOR-decoded file.
 fn parse_blocks(data: &[u8]) -> Result<Spt<'_>> {
     if data.len() % 4 != 0 {
-        return Err(bad(data.len() as u64, "file length multiple of 4", "odd tail"));
+        return Err(bad(
+            data.len() as u64,
+            "file length multiple of 4",
+            "odd tail",
+        ));
     }
     let mut blocks = Vec::new();
     let mut pos = 0usize;
@@ -113,7 +117,11 @@ fn parse_blocks(data: &[u8]) -> Result<Spt<'_>> {
             ));
         }
         if size % 4 != 0 {
-            return Err(bad(pos as u64, "block size multiple of 4", &size.to_string()));
+            return Err(bad(
+                pos as u64,
+                "block size multiple of 4",
+                &size.to_string(),
+            ));
         }
         blocks.push(Block {
             start: pos,
@@ -124,7 +132,9 @@ fn parse_blocks(data: &[u8]) -> Result<Spt<'_>> {
     }
     // The first block is the 8-word header (inject.cpp memcpy's SPTHEADER
     // from offset 0 and walks the same region as a block).
-    let first = blocks.first().ok_or_else(|| bad(0, "at least one block", "empty file"))?;
+    let first = blocks
+        .first()
+        .ok_or_else(|| bad(0, "at least one block", "empty file"))?;
     if first.size < 32 {
         return Err(bad(
             0,
@@ -233,6 +243,10 @@ impl EngineAdapter for SystemNnnAdapter {
         "system-nnn"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         if path.extension().and_then(|e| e.to_str()) != Some("spt") {
             return None;
@@ -247,9 +261,7 @@ impl EngineAdapter for SystemNnnAdapter {
                 return Some(Detection::heuristic(
                     "system-nnn",
                     0.45,
-                    vec![
-                        "`.spt` extension, XOR layer decodes to an 8-word header block".into(),
-                    ],
+                    vec!["`.spt` extension, XOR layer decodes to an 8-word header block".into()],
                 ));
             }
         }
@@ -260,7 +272,12 @@ impl EngineAdapter for SystemNnnAdapter {
         ))
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let raw = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let decoded = xor_layer(&raw);
         // Validate the walk before writing anything.
@@ -283,7 +300,7 @@ impl EngineAdapter for SystemNnnAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let raw = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let decoded = xor_layer(&raw);
         let spt = parse_blocks(&decoded)?;
@@ -306,7 +323,13 @@ impl EngineAdapter for SystemNnnAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let raw = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &raw).map_err(|e| VnforgeError::io(output, e))?;
@@ -371,7 +394,10 @@ impl EngineAdapter for SystemNnnAdapter {
             }
         }
         if out.len() % 4 != 0 {
-            return Err(VnforgeError::engine("system-nnn", "rebuilt file not dword aligned"));
+            return Err(VnforgeError::engine(
+                "system-nnn",
+                "rebuilt file not dword aligned",
+            ));
         }
         // Patch the header (first block, verbatim so far).
         let mt = message_table

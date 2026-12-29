@@ -37,8 +37,8 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> VnforgeError {
@@ -97,7 +97,11 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn init_huffman(r: &mut BitReader<'_>, nodes: &mut [(u16, u16); 512], pos: &mut usize) -> Result<u16> {
+fn init_huffman(
+    r: &mut BitReader<'_>,
+    nodes: &mut [(u16, u16); 512],
+    pos: &mut usize,
+) -> Result<u16> {
     if r.read(1) == 1 {
         let old = *pos;
         *pos += 1;
@@ -143,9 +147,9 @@ fn huffman_decode(input: &[u8], output_size: usize) -> Result<Vec<u8>> {
 
 struct EncodeNode {
     freq: u64,
-    left: i32,  // -1 for leaves
+    left: i32, // -1 for leaves
     right: i32,
-    value: u8,  // valid when left == -1
+    value: u8, // valid when left == -1
 }
 
 fn huffman_encode(data: &[u8]) -> Result<Vec<u8>> {
@@ -325,9 +329,12 @@ fn parse_pac(data: &[u8]) -> Result<Pac> {
     }
     let xored = &data[table_start..data.len() - 4];
     let decoded: Vec<u8> = xored.iter().map(|b| b ^ 0xFF).collect();
-    let table = huffman_decode(&decoded, count.checked_mul(ENTRY_SIZE).ok_or_else(|| {
-        VnforgeError::engine("minatosoft", "table size overflow")
-    })?)?;
+    let table = huffman_decode(
+        &decoded,
+        count
+            .checked_mul(ENTRY_SIZE)
+            .ok_or_else(|| VnforgeError::engine("minatosoft", "table size overflow"))?,
+    )?;
     let mut entries = Vec::with_capacity(count.min(100_000));
     for i in 0..count {
         let base = i * ENTRY_SIZE;
@@ -335,7 +342,10 @@ fn parse_pac(data: &[u8]) -> Result<Pac> {
             .get(base..base + ENTRY_SIZE)
             .ok_or_else(|| bad(base as u64, "76-byte table record", "short table"))?;
         let name_field = &rec[..NAME_FIELD];
-        let name_len = name_field.iter().position(|&b| b == 0).unwrap_or(NAME_FIELD);
+        let name_len = name_field
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(NAME_FIELD);
         let name_bytes = name_field[..name_len].to_vec();
         let name = TextEncoding::ShiftJis.decode(&name_bytes);
         let offset = u32::from_le_bytes(rec[64..68].try_into().unwrap()) as u64;
@@ -371,13 +381,7 @@ fn entry_contents(data: &[u8], e: &PacEntry) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     flate2::read::ZlibDecoder::new(blob)
         .read_to_end(&mut out)
-        .map_err(|err| {
-            bad(
-                e.offset,
-                "zlib stream",
-                format!("inflate error: {err}"),
-            )
-        })?;
+        .map_err(|err| bad(e.offset, "zlib stream", format!("inflate error: {err}")))?;
     if out.len() as u64 != e.size_orig {
         return Err(bad(
             e.offset,
@@ -430,9 +434,16 @@ fn strip_tags(bytes: &[u8]) -> Vec<u8> {
                     j += 1;
                 }
                 // groups of (\xA9|\xB2 @sNNN)
-                while j + 1 < rest.len() && (rest[j] == 0xA9 || rest[j] == 0xB2) && rest[j + 1] == b'@' {
+                while j + 1 < rest.len()
+                    && (rest[j] == 0xA9 || rest[j] == 0xB2)
+                    && rest[j + 1] == b'@'
+                {
                     let mut k = j + 3;
-                    if k < rest.len() && rest[k] == b's' && k + 1 < rest.len() && rest[k + 1].is_ascii_digit() {
+                    if k < rest.len()
+                        && rest[k] == b's'
+                        && k + 1 < rest.len()
+                        && rest[k + 1].is_ascii_digit()
+                    {
                         k += 2;
                         while k < rest.len() && rest[k].is_ascii_digit() {
                             k += 1;
@@ -498,10 +509,7 @@ fn classify(raw: &[u8]) -> SegmentKind {
     if stripped.starts_with(b"@v") {
         return SegmentKind::VoiceDialogue;
     }
-    if stripped.len() <= 24
-        && stripped.iter().all(|b| b.is_ascii())
-        && !stripped.contains(&b' ')
-    {
+    if stripped.len() <= 24 && stripped.iter().all(|b| b.is_ascii()) && !stripped.contains(&b' ') {
         return SegmentKind::Name;
     }
     SegmentKind::Text
@@ -585,6 +593,10 @@ impl EngineAdapter for MinatosoftAdapter {
         "minatosoft"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 4);
         if head.as_slice() == SIGNATURE {
@@ -609,7 +621,12 @@ impl EngineAdapter for MinatosoftAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let pac = parse_pac(&data)?;
         let prepared: Vec<(String, Vec<u8>)> = pac
@@ -620,9 +637,9 @@ impl EngineAdapter for MinatosoftAdapter {
         let total_bytes: u64 = prepared.iter().map(|(_, c)| c.len() as u64).sum();
         let names: Vec<String> = prepared.iter().map(|(n, _)| n.clone()).collect();
         let files = prepared.len();
-        prepared
-            .into_par_iter()
-            .try_for_each(|(name, contents)| write_entry(output_dir, &name, &contents).map(|_| ()))?;
+        prepared.into_par_iter().try_for_each(|(name, contents)| {
+            write_entry(output_dir, &name, &contents).map(|_| ())
+        })?;
         Ok(UnpackReport {
             output_dir: output_dir.to_path_buf(),
             files,
@@ -631,7 +648,7 @@ impl EngineAdapter for MinatosoftAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let mut out = Vec::new();
         let is_pac = data.len() >= 4 && &data[..4] == SIGNATURE;
@@ -655,7 +672,13 @@ impl EngineAdapter for MinatosoftAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -863,8 +886,16 @@ mod tests {
         let rebuilt = std::fs::read(&out).unwrap();
         let pac2 = parse_pac(&rebuilt).unwrap();
         assert_eq!(pac2.entries.len(), 3);
-        let script_entry = pac2.entries.iter().find(|e| e.name == "script/ev01.bin").unwrap();
-        let script = parse_bin(&entry_contents(&rebuilt, script_entry).unwrap(), script_entry.offset).unwrap();
+        let script_entry = pac2
+            .entries
+            .iter()
+            .find(|e| e.name == "script/ev01.bin")
+            .unwrap();
+        let script = parse_bin(
+            &entry_contents(&rebuilt, script_entry).unwrap(),
+            script_entry.offset,
+        )
+        .unwrap();
         let texts: Vec<String> = script
             .segments
             .iter()

@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use vnforge_core::{entries_to_json, translations_from_json, Registry};
+use vnforge_core::{entries_to_json, translations_from_json, EngineOptions, OpContext, Registry};
 use vnforge_engines::default_registry;
 
 #[derive(Parser)]
@@ -20,10 +20,36 @@ struct Cli {
     /// Force an engine adapter instead of auto-detection.
     #[arg(long, global = true)]
     engine: Option<String>,
+    /// Per-game key, repeatable: `--key VNFORGE_KIRIKIRI_CRYPT=hash`.
+    /// Overrides/adds to the `VNFORGE_*` environment variables.
+    #[arg(long = "key", value_name = "NAME=VALUE", value_parser = parse_key_pair, global = true)]
+    key: Vec<(String, String)>,
     #[arg(long, global = true)]
     verbose: bool,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// `--key NAME=VALUE` parser (clap renders the Err as an invalid-value
+/// error, so the CLI never proceeds with a half-parsed key).
+fn parse_key_pair(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(k, v)| (k.trim().to_owned(), v.to_owned()))
+        .ok_or_else(|| format!("expected NAME=VALUE, got `{s}`"))
+}
+
+/// One context for the whole invocation: a snapshot of the `VNFORGE_*`
+/// environment (the historical CLI behavior) plus `--key` overrides, then
+/// handed to the `*_with` methods. No later stage reads the environment.
+fn context(keys: &[(String, String)]) -> OpContext {
+    let mut options = EngineOptions::new();
+    for (name, value) in keys {
+        options = options.with(name, value);
+    }
+    OpContext {
+        options,
+        ..OpContext::ambient()
+    }
 }
 
 #[derive(Subcommand)]
@@ -96,6 +122,7 @@ fn main() {
 }
 
 fn run(reg: &Registry, cli: &Cli) -> vnforge_core::Result<String> {
+    let ctx = context(&cli.key);
     match &cli.cmd {
         Cmd::Detect { input } => {
             let det = reg.detect(input)?;
@@ -108,7 +135,9 @@ fn run(reg: &Registry, cli: &Cli) -> vnforge_core::Result<String> {
         }
         Cmd::List { input } => {
             let _ = reg.resolve(input, cli.engine.as_deref())?;
-            // Listing requires an archive listing API; MVP: detect + hint.
+            // The trait-level `list` API exists (used by the future GUI),
+            // but the CLI output contract for this subcommand is the
+            // detect + hint line, unchanged from the MVP.
             let det = reg.detect(input)?;
             Ok(format!(
                 "engine {} — use `vnforge unpack {}` to extract",
@@ -119,7 +148,7 @@ fn run(reg: &Registry, cli: &Cli) -> vnforge_core::Result<String> {
         Cmd::Unpack { input, output } => {
             let adapter = reg.resolve(input, cli.engine.as_deref())?;
             let out = out_path(input, "unpacked", output.as_ref());
-            let report = adapter.unpack(input, &out)?;
+            let report = adapter.unpack_with(input, &out, &ctx)?;
             Ok(format!(
                 "unpacked {} files ({}) → {}",
                 report.files,
@@ -129,7 +158,7 @@ fn run(reg: &Registry, cli: &Cli) -> vnforge_core::Result<String> {
         }
         Cmd::ExtractText { input, output } => {
             let adapter = reg.resolve(input, cli.engine.as_deref())?;
-            let entries = adapter.extract_text(input)?;
+            let entries = adapter.extract_text_with(input, &ctx)?;
             let json = entries_to_json(&entries);
             let out = out_path(input, "text.json", output.as_ref());
             std::fs::write(&out, json).map_err(|e| vnforge_core::VnforgeError::io(&out, e))?;
@@ -150,7 +179,7 @@ fn run(reg: &Registry, cli: &Cli) -> vnforge_core::Result<String> {
                     .map_err(|e| vnforge_core::VnforgeError::io(translations, e))?,
             )?;
             let out = out_path(input, "repacked", output.as_ref());
-            adapter.repack(input, &map, &out)?;
+            adapter.repack_with(input, &map, &out, &ctx)?;
             Ok(format!("repacked → {}", out.display()))
         }
     }
@@ -207,6 +236,7 @@ mod tests {
         let fx = fixture("kirikiri.xp3");
         let cli = Cli {
             engine: None,
+            key: Vec::new(),
             verbose: false,
             cmd: Cmd::ExtractText {
                 input: fx.clone(),

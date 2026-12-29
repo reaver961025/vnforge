@@ -28,8 +28,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -65,11 +65,27 @@ const TEXT_LIMIT: usize = 260;
 /// Decoded-text representation of one scanned code.
 #[derive(Debug, Clone)]
 enum CodeKind {
-    MsgName { text: Vec<u8> },
-    MsgText { unknown: u16, line: u32, text: Vec<u8> },
-    MsgNewLine { unknown: u16, line: u32 },
-    SelectText { choices: Vec<Vec<u8>> },
-    SetStr { str_type: u8, sp_index: u32, data_type: u8, text: Vec<u8> },
+    MsgName {
+        text: Vec<u8>,
+    },
+    MsgText {
+        unknown: u16,
+        line: u32,
+        text: Vec<u8>,
+    },
+    MsgNewLine {
+        unknown: u16,
+        line: u32,
+    },
+    SelectText {
+        choices: Vec<Vec<u8>>,
+    },
+    SetStr {
+        str_type: u8,
+        sp_index: u32,
+        data_type: u8,
+        text: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -193,7 +209,11 @@ fn emit_code(out: &mut Vec<u8>, kind: &CodeKind) {
             out.extend_from_slice(&0x0E00u16.to_le_bytes());
             write_enc_str(out, text);
         }
-        CodeKind::MsgText { unknown, line, text } => {
+        CodeKind::MsgText {
+            unknown,
+            line,
+            text,
+        } => {
             out.extend_from_slice(&0x0E01u16.to_le_bytes());
             out.extend_from_slice(&unknown.to_le_bytes());
             out.extend_from_slice(&line.to_le_bytes());
@@ -213,7 +233,12 @@ fn emit_code(out: &mut Vec<u8>, kind: &CodeKind) {
             }
             out.push(0xFF);
         }
-        CodeKind::SetStr { str_type, sp_index, data_type, text } => {
+        CodeKind::SetStr {
+            str_type,
+            sp_index,
+            data_type,
+            text,
+        } => {
             out.extend_from_slice(&0x0B17u16.to_le_bytes());
             out.push(*str_type);
             out.extend_from_slice(&sp_index.to_le_bytes());
@@ -362,7 +387,9 @@ fn repack_sdt(data: &[u8], translations: &TranslationMap, prefix: &str) -> Resul
             Ok(())
         };
         match &mut code.kind {
-            CodeKind::MsgName { text } | CodeKind::MsgText { text, .. } | CodeKind::SetStr { text, .. } => {
+            CodeKind::MsgName { text }
+            | CodeKind::MsgText { text, .. }
+            | CodeKind::SetStr { text, .. } => {
                 apply(text, "")?;
             }
             CodeKind::SelectText { choices } => {
@@ -400,8 +427,10 @@ fn repack_sdt(data: &[u8], translations: &TranslationMap, prefix: &str) -> Resul
         // Trampoline entry: [u32 code-relative target][block]... — the
         // block is re-emitted with the (possibly translated) texts, so its
         // size is the sum of the re-emitted codes, not the original span.
-        let block_codes: Vec<&TextCode> =
-            codes.iter().filter(|k| (beg..end).contains(&k.beg)).collect();
+        let block_codes: Vec<&TextCode> = codes
+            .iter()
+            .filter(|k| (beg..end).contains(&k.beg))
+            .collect();
         let block_bytes: usize = block_codes.iter().map(|k| code_len(&k.kind)).sum();
         let target = (c + p0 as u64 + 4) as u32;
         append.extend_from_slice(&target.to_le_bytes());
@@ -443,7 +472,11 @@ fn parse_dat(data: &[u8]) -> Result<Vec<DatEntry>> {
     }
     let index_size = le32(data, 0)? as usize;
     if index_size == 0 || index_size % 268 != 0 || index_size > data.len() - 4 {
-        return Err(bad(0, "index size (multiple of 268, within file)", &index_size.to_string()));
+        return Err(bad(
+            0,
+            "index size (multiple of 268, within file)",
+            &index_size.to_string(),
+        ));
     }
     let count = index_size / 268;
     if count > 100_000 {
@@ -492,13 +525,19 @@ impl EngineAdapter for ValkyriaAdapter {
         "valkyria"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         // Both formats are magic-less: structural probing. The DAT check is
         // light (the first entries only) so huge archives probe cheaply.
         let data = vnforge_core::probe_prefix(path, 8192);
         if data.len() >= 20
             && parse_sdt_hdr(&data).is_ok()
-            && parse_sdt_hdr(&data).map(|h| h.label_count > 0).unwrap_or(false)
+            && parse_sdt_hdr(&data)
+                .map(|h| h.label_count > 0)
+                .unwrap_or(false)
         {
             // Stronger than the loose keypak block-alignment heuristic:
             // the label table and check-data window must parse consistently.
@@ -538,7 +577,12 @@ impl EngineAdapter for ValkyriaAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let name = input
             .file_name()
@@ -577,7 +621,7 @@ impl EngineAdapter for ValkyriaAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let name = input
             .file_name()
@@ -598,15 +642,21 @@ impl EngineAdapter for ValkyriaAdapter {
             let blob = data
                 .get(data_base + e.offset as usize..data_base + (e.offset + e.size) as usize)
                 .ok_or_else(|| bad(e.offset, "entry slice", "out of bounds"))?;
-            let hdr = parse_sdt_hdr(blob)
-                .map_err(|_| bad(e.offset, "inner SDT header", "invalid"))?;
+            let hdr =
+                parse_sdt_hdr(blob).map_err(|_| bad(e.offset, "inner SDT header", "invalid"))?;
             let codes = scan_codes(blob, &hdr)?;
             out.extend(code_texts(&codes, &sdt_prefix(&e.name)));
         }
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -669,7 +719,10 @@ mod tests {
             .unpack(&fixture("valkyria.dat"), dir.path())
             .unwrap();
         assert_eq!(rep.files, 3);
-        assert_eq!(rep.entry_names, vec!["scenario.sdt", "cg001.mg2", "sound.dat"]);
+        assert_eq!(
+            rep.entry_names,
+            vec!["scenario.sdt", "cg001.mg2", "sound.dat"]
+        );
         let sdt = std::fs::read(dir.path().join("scenario.sdt")).unwrap();
         assert_eq!(sdt, std::fs::read(fixture("scenario.sdt")).unwrap());
     }
@@ -689,10 +742,16 @@ mod tests {
         let data = std::fs::read(fixture("valkyria.dat")).unwrap();
         let mut bad_data = data.clone();
         bad_data[0..4].copy_from_slice(&7u32.to_le_bytes()); // not multiple of 268
-        assert!(matches!(parse_dat(&bad_data), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_dat(&bad_data),
+            Err(VnforgeError::Parse { .. })
+        ));
         let mut bad_sdt = std::fs::read(fixture("scenario.sdt")).unwrap();
         bad_sdt[0..4].copy_from_slice(&u32::MAX.to_le_bytes()); // hdr_size insane
-        assert!(matches!(parse_sdt_hdr(&bad_sdt), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_sdt_hdr(&bad_sdt),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -706,12 +765,19 @@ mod tests {
 
     #[test]
     fn extract_text_finds_dialogue() {
-        let entries = ValkyriaAdapter.extract_text(&fixture("valkyria.dat")).unwrap();
+        let entries = ValkyriaAdapter
+            .extract_text(&fixture("valkyria.dat"))
+            .unwrap();
         let find = |id: &str| {
             entries
                 .iter()
                 .find(|e| e.id == id)
-                .unwrap_or_else(|| panic!("missing {id}: {:?}", entries.iter().map(|e| &e.id).collect::<Vec<_>>()))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing {id}: {:?}",
+                        entries.iter().map(|e| &e.id).collect::<Vec<_>>()
+                    )
+                })
                 .source
                 .clone()
         };
@@ -723,7 +789,9 @@ mod tests {
         assert_eq!(find("scenario.sdt:7:1"), "いいえ");
         assert_eq!(find("scenario.sdt:8"), "システム文字列設定");
         // Loose .sdt gives the same ids.
-        let loose = ValkyriaAdapter.extract_text(&fixture("scenario.sdt")).unwrap();
+        let loose = ValkyriaAdapter
+            .extract_text(&fixture("scenario.sdt"))
+            .unwrap();
         assert_eq!(loose.len(), entries.len());
     }
 
@@ -797,6 +865,12 @@ mod tests {
         let err = ValkyriaAdapter
             .repack(&fixture("scenario.sdt"), &map, &dir.path().join("x.sdt"))
             .unwrap_err();
-        assert!(matches!(err, VnforgeError::Engine { engine: "valkyria", .. }));
+        assert!(matches!(
+            err,
+            VnforgeError::Engine {
+                engine: "valkyria",
+                ..
+            }
+        ));
     }
 }

@@ -22,8 +22,8 @@ use std::path::Path;
 
 use aes::cipher::{BlockDecryptMut, KeyIvInit};
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -38,9 +38,8 @@ fn le32(b: &[u8], off: usize) -> Result<u32> {
 }
 
 const DEFAULT_KEY: [u8; 32] = [
-    0x60, 0x21, 0x7D, 0xC6, 0x5E, 0x7B, 0x5D, 0x67, 0xA6, 0x51, 0xEA, 0x9B, 0x30, 0x54, 0xEA,
-    0x36, 0x0C, 0xD5, 0x62, 0x6E, 0xFA, 0xB8, 0x68, 0x6C, 0xD5, 0x87, 0xE7, 0x7B, 0x9C, 0xA3,
-    0x92, 0x40,
+    0x60, 0x21, 0x7D, 0xC6, 0x5E, 0x7B, 0x5D, 0x67, 0xA6, 0x51, 0xEA, 0x9B, 0x30, 0x54, 0xEA, 0x36,
+    0x0C, 0xD5, 0x62, 0x6E, 0xFA, 0xB8, 0x68, 0x6C, 0xD5, 0x87, 0xE7, 0x7B, 0x9C, 0xA3, 0x92, 0x40,
 ];
 const AES_IV: &[u8; 16] = b"FamilyAdvSystem ";
 const CHUNK: usize = 0x1000;
@@ -61,7 +60,10 @@ fn chunk_key(chunk_index: u32) -> [u8; 32] {
     for half in 0..2 {
         let mut k = [0u8; 16];
         for (i, slot) in k.iter_mut().enumerate() {
-            *slot = rotl8(DEFAULT_KEY[16 * half + ((start as usize + i) % 16)], chunk_index);
+            *slot = rotl8(
+                DEFAULT_KEY[16 * half + ((start as usize + i) % 16)],
+                chunk_index,
+            );
         }
         key[16 * half..16 * half + 16].copy_from_slice(&md5::Md5::digest(k));
     }
@@ -151,11 +153,19 @@ fn parse_csaf(data: &[u8]) -> Result<CsafArc> {
                 .collect::<Vec<u16>>(),
         );
         if name.is_empty() {
-            return Err(bad((names_at + npos) as u64, "non-empty entry name", "empty"));
+            return Err(bad(
+                (names_at + npos) as u64,
+                "non-empty entry name",
+                "empty",
+            ));
         }
         npos = end + 2 + 8; // NUL + 8 unknown bytes
         if npos > names.len() {
-            return Err(bad((names_at + npos) as u64, "name entry within section", "EOF"));
+            return Err(bad(
+                (names_at + npos) as u64,
+                "name entry within section",
+                "EOF",
+            ));
         }
         let end_off = (start_chunk as u64) * CHUNK as u64 + size as u64;
         if end_off > data.len() as u64 {
@@ -197,6 +207,15 @@ impl EngineAdapter for FamilyAdvAdapter {
         "familyadv"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("verbatim-only: no public writer"),
+            extract_text: Support::Unsupported,
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
         if head.starts_with(b"CSAF") {
@@ -206,7 +225,11 @@ impl EngineAdapter for FamilyAdvAdapter {
                     "familyadv",
                     vec![format!(
                         "magic `CSAF` + archive flag ({})",
-                        if flags & FLAG_ENCRYPTED != 0 { "encrypted" } else { "plain" }
+                        if flags & FLAG_ENCRYPTED != 0 {
+                            "encrypted"
+                        } else {
+                            "plain"
+                        }
                     )],
                 ));
             }
@@ -214,7 +237,12 @@ impl EngineAdapter for FamilyAdvAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_csaf(&data)?;
         let mut files = 0usize;
@@ -233,7 +261,7 @@ impl EngineAdapter for FamilyAdvAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, _input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         // No public documentation of the CSAF script payload format.
         Err(VnforgeError::Unsupported {
             engine: "familyadv",
@@ -241,7 +269,13 @@ impl EngineAdapter for FamilyAdvAdapter {
         })
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -298,11 +332,17 @@ mod tests {
         let data = std::fs::read(fixture("familyadv.csaf")).unwrap();
         let mut bad_data = data.clone();
         bad_data[0] = b'X';
-        assert!(matches!(parse_csaf(&bad_data), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_csaf(&bad_data),
+            Err(VnforgeError::Parse { .. })
+        ));
         // archive flag missing
         let mut no_flag = data.clone();
         no_flag[4..8].copy_from_slice(&0u32.to_le_bytes());
-        assert!(matches!(parse_csaf(&no_flag), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_csaf(&no_flag),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]

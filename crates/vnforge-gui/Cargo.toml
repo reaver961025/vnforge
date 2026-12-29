@@ -1,0 +1,45 @@
+[package]
+name = "vnforge-gui"
+description = "vnforge GUI (egui): browse, preview, unpack and repack visual-novel archives"
+edition.workspace = true
+version.workspace = true
+# eframe 0.38 / modern-egui 0.3 target Rust 1.95. The rest of the
+# workspace (core/engines/cli) keeps the 1.75 MSRV untouched.
+rust-version = "1.95"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "vnforge-gui"
+path = "src/main.rs"
+
+[dependencies]
+vnforge-core = { path = "../vnforge-core" }
+vnforge-engines = { path = "../vnforge-engines" }
+# glow renderer: the most forgiving on old GPUs / VMs / remote desktops
+# (the wgpu default needs Vulkan/DX12-class drivers).
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
+egui = "0.38"
+egui_extras = "0.38"
+modern-egui = "0.3"
+encoding_rs.workspace = true
+serde_json.workspace = true
+# rfd 0.15 defaults to the xdg-desktop-portal backend on Linux (no GTK);
+# on Windows/macOS it uses the native dialogs.
+rfd = "0.15"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

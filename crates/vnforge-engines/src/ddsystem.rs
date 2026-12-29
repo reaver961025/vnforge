@@ -27,8 +27,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -59,8 +59,9 @@ fn ddp_uncompress(compressed: &[u8], uncompressed_len: usize) -> Result<Vec<u8>>
         if flag < 0x1D {
             copy_len = flag as usize + 1;
         } else if flag == 0x1D {
-            copy_len = *compressed.get(cur).ok_or_else(|| bad(cur as u64, "len byte", "EOF"))?
-                as usize
+            copy_len = *compressed
+                .get(cur)
+                .ok_or_else(|| bad(cur as u64, "len byte", "EOF"))? as usize
                 + 0x1E;
             cur += 1;
         } else if flag == 0x1E {
@@ -84,7 +85,9 @@ fn ddp_uncompress(compressed: &[u8], uncompressed_len: usize) -> Result<Vec<u8>>
                 offset = ((flag >> 2) & 7) as usize;
             } else if flag & 0x60 == 0x40 {
                 copy_len = (flag & 0x1F) as usize + 4;
-                offset = *compressed.get(cur).ok_or_else(|| bad(cur as u64, "offset byte", "EOF"))?
+                offset = *compressed
+                    .get(cur)
+                    .ok_or_else(|| bad(cur as u64, "offset byte", "EOF"))?
                     as usize;
                 cur += 1;
             } else {
@@ -134,9 +137,9 @@ fn ddp_uncompress(compressed: &[u8], uncompressed_len: usize) -> Result<Vec<u8>>
                 let src = written
                     .checked_sub(offset)
                     .ok_or_else(|| bad(cur as u64, "back-reference within output", "underflow"))?;
-                let b = *out
-                    .get(src)
-                    .ok_or_else(|| bad(cur as u64, "back-reference within output", "out of bounds"))?;
+                let b = *out.get(src).ok_or_else(|| {
+                    bad(cur as u64, "back-reference within output", "out of bounds")
+                })?;
                 out[written] = b;
                 written += 1;
             }
@@ -164,8 +167,7 @@ fn hxb_crypto(data: &mut [u8]) {
         return;
     }
     let seed = ((data[8] as u32) << 16) | ((data[9] as u32) << 8) | data[10] as u32;
-    let key = (((seed << 5) ^ 0xA5).wrapping_mul(seed.wrapping_add(0x6F349)))
-        ^ 0x34A9_B129;
+    let key = (((seed << 5) ^ 0xA5).wrapping_mul(seed.wrapping_add(0x6F349))) ^ 0x34A9_B129;
     let key_bits = key.to_le_bytes();
     let limit = data.len().min(seed as usize);
     for (i, b) in data.iter_mut().enumerate().take(limit).skip(0x10) {
@@ -265,7 +267,13 @@ fn ddsys_exp(data: &[u8], pos: &mut usize) -> Result<()> {
 /// ddsys_print_str: one string argument (0x00 prefix -> read to NUL;
 /// bytes >= 0x20 form an inline string). Only cp932-decodable runs become
 /// strings (matching the reference's UnicodeDecodeError skip).
-fn ddsys_print_str(data: &[u8], pos: &mut usize, out: &mut HxbParse, script_id: u16, inst_offset: usize) -> Result<()> {
+fn ddsys_print_str(
+    data: &[u8],
+    pos: &mut usize,
+    out: &mut HxbParse,
+    script_id: u16,
+    inst_offset: usize,
+) -> Result<()> {
     let &a = data
         .get(*pos)
         .ok_or_else(|| bad(*pos as u64, "string argument", "EOF"))?;
@@ -506,7 +514,10 @@ fn repack_hxb(decrypted: &[u8], translations: &TranslationMap, prefix: &str) -> 
     let mut delta: i64 = 0;
     for (off, len, bytes) in &replacements {
         if *off < cur {
-            return Err(VnforgeError::engine("ddsystem", "overlapping string replacements"));
+            return Err(VnforgeError::engine(
+                "ddsystem",
+                "overlapping string replacements",
+            ));
         }
         out.extend_from_slice(&decrypted[cur..*off]);
         out.extend_from_slice(bytes);
@@ -671,7 +682,8 @@ fn parse_ddp(data: &[u8]) -> Result<DdpArc> {
                 let at = pos;
                 let entry_len = *data
                     .get(at)
-                    .ok_or_else(|| bad(at as u64, "entry length", "EOF"))? as usize;
+                    .ok_or_else(|| bad(at as u64, "entry length", "EOF"))?
+                    as usize;
                 if entry_len < 17 {
                     return Err(bad(at as u64, "entry length >= 17", &entry_len.to_string()));
                 }
@@ -682,7 +694,10 @@ fn parse_ddp(data: &[u8]) -> Result<DdpArc> {
                 let name_bytes = data
                     .get(at + 17..at + 17 + name_len)
                     .ok_or_else(|| bad(at as u64, "entry name", "EOF"))?;
-                let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+                let nul = name_bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_bytes.len());
                 let name = TextEncoding::ShiftJis.decode(&name_bytes[..nul]);
                 let stored = if comprlen != 0 { comprlen } else { uncomprlen } as u64;
                 let end = offset
@@ -738,8 +753,16 @@ fn build_ddp(arc: &DdpArc, blobs: &[Vec<u8>]) -> Vec<u8> {
             out.extend_from_slice(b);
         }
         for ((e, b), off) in arc.entries.iter().zip(blobs.iter()).zip(offsets.iter()) {
-            let comprlen = if e.compressed_len != 0 { b.len() as u32 } else { 0 };
-            let uncomprlen = if comprlen != 0 { e.uncompressed_len } else { b.len() as u32 };
+            let comprlen = if e.compressed_len != 0 {
+                b.len() as u32
+            } else {
+                0
+            };
+            let uncomprlen = if comprlen != 0 {
+                e.uncompressed_len
+            } else {
+                b.len() as u32
+            };
             out.extend_from_slice(&off.to_le_bytes());
             out.extend_from_slice(&uncomprlen.to_le_bytes());
             out.extend_from_slice(&comprlen.to_le_bytes());
@@ -814,8 +837,16 @@ fn build_ddp(arc: &DdpArc, blobs: &[Vec<u8>]) -> Vec<u8> {
                 let b = &blobs[i];
                 let name_bytes = TextEncoding::ShiftJis.encode(&e.name);
                 let entry_len = 17 + name_bytes.len() + 1;
-                let comprlen = if e.compressed_len != 0 { b.len() as u32 } else { 0 };
-                let uncomprlen = if comprlen != 0 { e.uncompressed_len } else { b.len() as u32 };
+                let comprlen = if e.compressed_len != 0 {
+                    b.len() as u32
+                } else {
+                    0
+                };
+                let uncomprlen = if comprlen != 0 {
+                    e.uncompressed_len
+                } else {
+                    b.len() as u32
+                };
                 out.push(entry_len as u8);
                 out.extend_from_slice(&data_offsets[i].to_le_bytes());
                 out.extend_from_slice(&uncomprlen.to_le_bytes());
@@ -842,6 +873,10 @@ impl EngineAdapter for DdSystemAdapter {
         "ddsystem"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 4);
         if head.as_slice() == b"DDP2" {
@@ -858,7 +893,12 @@ impl EngineAdapter for DdSystemAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_ddp(&data)?;
         let mut files = 0usize;
@@ -880,7 +920,7 @@ impl EngineAdapter for DdSystemAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_ddp(&data)?;
         let mut out = Vec::new();
@@ -906,7 +946,13 @@ impl EngineAdapter for DdSystemAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -950,9 +996,13 @@ mod tests {
         // "abcabcabcX" via: 3 literals, then match (len 6, dist 3).
         let data = b"abcabcabcX";
         let stream = [
-            0x02, b'a', b'b', b'c', // flag 2 -> 3 literals
+            0x02,
+            b'a',
+            b'b',
+            b'c',                            // flag 2 -> 3 literals
             0x20 | ((3 - 1) << 2) | (6 - 3), // short match: len 6, dist 3
-            0x00, b'X', // 1 literal
+            0x00,
+            b'X', // 1 literal
         ];
         assert_eq!(ddp_uncompress(&stream, data.len()).unwrap(), data);
         // error on truncated stream
@@ -993,11 +1043,17 @@ mod tests {
         let data = std::fs::read(fixture("ddsystem_ddp2.dat")).unwrap();
         let mut bad_data = data.clone();
         bad_data[0] = b'X';
-        assert!(matches!(parse_ddp(&bad_data), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_ddp(&bad_data),
+            Err(VnforgeError::Parse { .. })
+        ));
         let mut bad_hxb = std::fs::read(fixture("ddsystem_ddp2.dat")).unwrap();
         // corrupt entry count
         bad_hxb[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(parse_ddp(&bad_hxb), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_ddp(&bad_hxb),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -1066,13 +1122,16 @@ mod tests {
             .repack(&fixture("ddsystem_ddp3.dat"), &map, &out)
             .unwrap();
         let reloaded = DdSystemAdapter.extract_text(&out).unwrap();
-        assert!(reloaded.iter().any(|e| e.source == "これは翻訳済みのセリフです。"));
+        assert!(reloaded
+            .iter()
+            .any(|e| e.source == "これは翻訳済みのセリフです。"));
         // untouched strings survive
         assert!(reloaded.iter().any(|e| e.source == "はい"));
         // the length field was updated: decrypt covers the whole body
         let arc = parse_ddp(&std::fs::read(&out).unwrap()).unwrap();
         let plain = decode_entry(&std::fs::read(&out).unwrap(), &arc.entries[0]).unwrap();
-        let len_field = ((plain[8] as usize) << 16) | ((plain[9] as usize) << 8) | plain[10] as usize;
+        let len_field =
+            ((plain[8] as usize) << 16) | ((plain[9] as usize) << 8) | plain[10] as usize;
         assert_eq!(len_field, plain.len());
     }
 }

@@ -17,8 +17,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -81,11 +81,7 @@ fn parse_ikura(data: &[u8]) -> Result<Vec<IkuraEntry>> {
         if end > data.len() as u64 {
             return Err(bad((at + 12) as u64, "entry within file", "out of bounds"));
         }
-        entries.push(IkuraEntry {
-            name,
-            offset,
-            size,
-        });
+        entries.push(IkuraEntry { name, offset, size });
     }
     Ok(entries)
 }
@@ -95,6 +91,15 @@ pub struct IkuraAdapter;
 impl EngineAdapter for IkuraAdapter {
     fn id(&self) -> vnforge_core::EngineId {
         "ikura"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("verbatim-only: extract-only reference"),
+            extract_text: Support::Unsupported,
+            required_keys: Vec::new(),
+        }
     }
 
     fn probe(&self, path: &Path) -> Option<Detection> {
@@ -108,7 +113,12 @@ impl EngineAdapter for IkuraAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let entries = parse_ikura(&data)?;
         let mut files = 0usize;
@@ -129,7 +139,7 @@ impl EngineAdapter for IkuraAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, _input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         // The Ikura GDL script format has no public reference (engine_ikura
         // documents GGP images and the SM2MPX10 container only).
         Err(VnforgeError::Unsupported {
@@ -138,7 +148,13 @@ impl EngineAdapter for IkuraAdapter {
         })
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -181,11 +197,17 @@ mod tests {
         let data = std::fs::read(fixture("ikura.dat")).unwrap();
         let mut bad_data = data.clone();
         bad_data[0] = b'X';
-        assert!(matches!(parse_ikura(&bad_data), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_ikura(&bad_data),
+            Err(VnforgeError::Parse { .. })
+        ));
         // entry count exceeding the index span
         let mut bad_count = data.clone();
         bad_count[8..12].copy_from_slice(&1_000u32.to_le_bytes());
-        assert!(matches!(parse_ikura(&bad_count), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_ikura(&bad_count),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -213,7 +235,9 @@ mod tests {
             .repack(&fixture("ikura.dat"), &map, &out)
             .unwrap_err();
         assert!(matches!(err, VnforgeError::Unsupported { .. }));
-        let err = IkuraAdapter.extract_text(&fixture("ikura.dat")).unwrap_err();
+        let err = IkuraAdapter
+            .extract_text(&fixture("ikura.dat"))
+            .unwrap_err();
         assert!(matches!(err, VnforgeError::Unsupported { .. }));
     }
 }

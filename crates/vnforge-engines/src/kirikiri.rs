@@ -12,22 +12,26 @@
 //! krkr2, GARbro and arc_unpacker; there is no "rle" mode. Per-game entry
 //! encryption (the `0x80000000` protect bit in the `info` chunk) is
 //! handled through the GARbro `ICrypt` port in `kirikiri_crypto.rs`:
-//! the scheme is selected via `VNFORGE_KIRIKIRI_CRYPT`; missing scheme
-//! surfaces as a typed Engine error. GARbro's per-title auto-detection
+//! the scheme is the `VNFORGE_KIRIKIRI_CRYPT` option (read from
+//! `OpContext`; the CLI snapshots it from the environment); a missing
+//! scheme surfaces as a typed `MissingKey` error. GARbro's per-title
+//! auto-detection
 //! (`KnownSchemes` game database) is not reproduced — users name the
 //! scheme explicitly instead.
 
 use std::io::Read as _;
 use std::path::Path;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, FileEntry, KeyFormat, KeySpec, OpContext,
+    OpenArchive, OpenArchiveBuilder, ProgressEvent, ProgressPhase, Result, Support, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
-use crate::kirikiri_crypto::{decrypt_entry, scheme_from_env, EntryKey};
+use crate::kirikiri_crypto::{decrypt_entry, EntryKey};
 
 /// 11 bytes, per krkr2 `XP3Mark1` + `XP3Mark2`.
 const XP3_MAGIC: [u8; 11] = [
@@ -287,7 +291,14 @@ fn parse_file_chunk(chunk: &[u8]) -> Result<Xp3File> {
                 f.uncompressed_size = b.u64()?;
                 f.archive_size = b.u64()?;
                 let nchars = b.u16()? as usize; // krkr2: tjs_uint16 name length (XP3Archive.cpp)
-                let name = String::from_utf16le_lossy(b.bytes(nchars * 2)?);
+                                                // String::from_utf16le_lossy is stable since 1.98 (MSRV here
+                                                // is 1.75): decode LE pairs via from_utf16_lossy instead.
+                let raw = b.bytes(nchars * 2)?;
+                let units: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                    .collect();
+                let name = String::from_utf16_lossy(&units);
                 f.name = name;
             }
             CHUNK_TIME => f.timestamp = Some(b.u64()?),
@@ -318,7 +329,11 @@ fn parse_file_chunk(chunk: &[u8]) -> Result<Xp3File> {
     Ok(f)
 }
 
-fn file_bytes(arch: &Xp3Archive, file: &Xp3File) -> Result<Vec<u8>> {
+/// Bytes for one entry: segments decompressed in order, then the per-game
+/// scheme (GARbro ICrypt semantics) applied for protected entries.
+/// `crypt` is the raw `VNFORGE_KIRIKIRI_CRYPT` option value (already
+/// resolved from the OpContext — the crypto helpers stay pure).
+fn file_bytes(arch: &Xp3Archive, file: &Xp3File, crypt: Option<&str>) -> Result<Vec<u8>> {
     // Multi-segment files: concatenate decompressed segments in order
     // (krkr2 uses this for shared Vorbis codebooks).
     let mut out = Vec::with_capacity(file.uncompressed_size as usize);
@@ -337,10 +352,10 @@ fn file_bytes(arch: &Xp3Archive, file: &Xp3File) -> Result<Vec<u8>> {
             out.extend_from_slice(stored);
         }
     }
-    // Protected entries: apply the per-game scheme from the env var
-    // (GARbro ICrypt semantics — decrypt the decompressed stream).
+    // Protected entries: apply the per-game scheme (decrypt the
+    // decompressed stream).
     if file.protect & 0x8000_0000 != 0 {
-        let scheme = match scheme_from_env() {
+        let scheme = match crate::kirikiri_crypto::scheme_from_option(crypt) {
             Some(s) if crate::kirikiri_crypto::scheme_is_supported(&s) => s,
             Some(s) => {
                 return Err(VnforgeError::engine(
@@ -448,6 +463,21 @@ impl EngineAdapter for KirikiriAdapter {
         "kirikiri"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Full,
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_KIRIKIRI_CRYPT",
+                description: "per-title crypt scheme, needed only for entries with the \
+protect flag 0x80000000 (plain scheme name, `name@Title` or `name:params`; \
+see README \"Encrypted archives & external keys\")",
+                format: KeyFormat::Text,
+            }],
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 11);
         if head.len() == 11 && head[..11] == XP3_MAGIC[..] {
@@ -466,33 +496,51 @@ impl EngineAdapter for KirikiriAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arch = parse_xp3(data)?;
         std::fs::create_dir_all(output_dir).map_err(|e| VnforgeError::io(output_dir, e))?;
+        let crypt = ctx.options.get("VNFORGE_KIRIKIRI_CRYPT");
+        let total = arch.files.len();
         // akaibu-style parallel extraction (rayon `par_iter` over entries).
-        let results: Vec<Result<(String, u64, usize)>> = arch
+        // Cancellation: the `Result` collection stops scheduling work after
+        // the first `Err(Cancelled)` (best-effort — in-flight items may
+        // still write out, see `VnforgeError::Cancelled`).
+        let results: Vec<(String, u64)> = arch
             .files
             .par_iter()
-            .map(|f| {
-                let bytes = file_bytes(&arch, f)?;
+            .enumerate()
+            .map(|(i, f)| {
+                ctx.check_cancel()?;
+                let bytes = file_bytes(&arch, f, crypt)?;
                 let sum = adler32_slice(&bytes);
                 if sum != f.checksum {
                     // Corrupt/modified entry: warn, keep going (no panic).
                     tracing::warn!(entry = %f.name, "adler32 mismatch: index {:#x} != computed {sum:#x}", f.checksum);
                 }
                 write_entry(output_dir, &f.name, &bytes)?;
-                Ok((f.name.clone(), bytes.len() as u64, 1))
+                ctx.emit(ProgressEvent {
+                    phase: ProgressPhase::Unpack,
+                    current: i + 1,
+                    total,
+                    entry: Some(f.name.clone()),
+                });
+                Ok((f.name.clone(), bytes.len() as u64))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let mut report = UnpackReport {
             output_dir: output_dir.to_path_buf(),
             files: 0,
             total_bytes: 0,
             entry_names: Vec::new(),
         };
-        for r in results {
-            let (name, len, _) = r?;
+        for (name, len) in results {
             report.files += 1;
             report.total_bytes += len;
             report.entry_names.push(name);
@@ -500,15 +548,21 @@ impl EngineAdapter for KirikiriAdapter {
         Ok(report)
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
+        ctx.check_cancel()?;
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arch = parse_xp3(data)?;
+        let crypt = ctx.options.get("VNFORGE_KIRIKIRI_CRYPT");
+        let scripts: Vec<&Xp3File> = arch
+            .files
+            .iter()
+            .filter(|f| f.name.to_lowercase().ends_with(".ks"))
+            .collect();
+        let total = scripts.len();
         let mut entries = Vec::new();
-        for f in &arch.files {
-            if !f.name.to_lowercase().ends_with(".ks") {
-                continue;
-            }
-            let bytes = file_bytes(&arch, f)?;
+        for (si, f) in scripts.iter().enumerate() {
+            ctx.check_cancel()?;
+            let bytes = file_bytes(&arch, f, crypt)?;
             for (i, line) in ks_lines(&bytes).iter().enumerate() {
                 if is_text_line(line) {
                     entries.push(TextEntry {
@@ -519,11 +573,54 @@ impl EngineAdapter for KirikiriAdapter {
                     });
                 }
             }
+            ctx.emit(ProgressEvent {
+                phase: ProgressPhase::ExtractText,
+                current: si + 1,
+                total,
+                entry: Some(f.name.clone()),
+            });
         }
         Ok(entries)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn open(&self, input: &Path, ctx: &OpContext) -> Result<OpenArchive> {
+        let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
+        let arch = Arc::new(parse_xp3(data)?);
+        let crypt = ctx.options.get("VNFORGE_KIRIKIRI_CRYPT").map(str::to_owned);
+        let mut builder = OpenArchiveBuilder::new("kirikiri", input);
+        for f in &arch.files {
+            let entry = FileEntry {
+                name: f.name.clone(),
+                // First segment's offset; multi-segment files store the
+                // rest at their own segment offsets (sums below).
+                offset: f.segments.first().map(|s| s.offset).unwrap_or(0),
+                stored_size: f.segments.iter().map(|s| s.stored).sum(),
+                uncompressed_size: f.uncompressed_size,
+            };
+            let arch = Arc::clone(&arch);
+            let f = f.clone();
+            let crypt = crypt.clone();
+            builder = builder.entry(entry, move || file_bytes(&arch, &f, crypt.as_deref()));
+        }
+        builder.build()
+    }
+
+    fn list(&self, input: &Path, ctx: &OpContext) -> Result<Vec<FileEntry>> {
+        Ok(self.open(input, ctx)?.entries().to_vec())
+    }
+
+    fn read_entry(&self, input: &Path, entry: &FileEntry, ctx: &OpContext) -> Result<Vec<u8>> {
+        self.open(input, ctx)?.read_by_name(&entry.name)
+    }
+
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
+        ctx.check_cancel()?;
         let raw_src = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             // Acceptance criterion: byte-identical round-trip with no
@@ -535,12 +632,21 @@ impl EngineAdapter for KirikiriAdapter {
             return Ok(());
         }
         let mut arch = parse_xp3(raw_src.clone())?;
+        let crypt = ctx.options.get("VNFORGE_KIRIKIRI_CRYPT");
         let mut body: Vec<u8> = Vec::new();
         let header_len = match arch.version {
             VersionBlock::Old { .. } => 0x0b,
             VersionBlock::Current { .. } => 0x28,
         };
+        let total = arch.files.len();
         for idx in 0..arch.files.len() {
+            ctx.check_cancel()?;
+            ctx.emit(ProgressEvent {
+                phase: ProgressPhase::Repack,
+                current: idx + 1,
+                total,
+                entry: Some(arch.files[idx].name.clone()),
+            });
             let f = &arch.files[idx];
             let name = f.name.clone();
             let translatable = name.to_lowercase().ends_with(".ks");
@@ -549,7 +655,7 @@ impl EngineAdapter for KirikiriAdapter {
                     .keys()
                     .any(|k| k.starts_with(&format!("{name}:")));
             if touched {
-                let raw = file_bytes(&arch, &arch.files[idx])?;
+                let raw = file_bytes(&arch, &arch.files[idx], crypt)?;
                 let (new_bytes, replaced) = patch_ks(&raw, translations, &f.name);
                 if replaced == 0 {
                     let f = &mut arch.files[idx];
@@ -569,7 +675,7 @@ impl EngineAdapter for KirikiriAdapter {
                     // protected XP3 for the same game (the checksum field
                     // keeps the plaintext's adler32, matching unpack).
                     let payload = if f.protect & 0x8000_0000 != 0 {
-                        let scheme = scheme_from_env()
+                        let scheme = crate::kirikiri_crypto::scheme_from_option(crypt)
                             .ok_or_else(crate::kirikiri_crypto::missing_scheme_error)?;
                         if !crate::kirikiri_crypto::scheme_is_supported(&scheme) {
                             return Err(VnforgeError::engine(
@@ -653,6 +759,7 @@ impl EngineAdapter for KirikiriAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vnforge_core::{CancelToken, EngineOptions};
 
     fn fixture(name: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -745,9 +852,210 @@ mod tests {
     // env-var mutation is serialized into one test (cargo runs tests in
     // parallel inside a binary; set/remove would race).
 
+    // ----- OpContext: cancellation, progress, list/read_entry -------------
+
+    #[test]
+    fn cancelled_token_aborts_unpack_and_repack() {
+        let ctx = OpContext {
+            cancel: CancelToken::new(),
+            ..OpContext::default()
+        };
+        ctx.cancel.cancel();
+        let dir = tempfile::tempdir().unwrap();
+        let err = KirikiriAdapter
+            .unpack_with(&fixture("kirikiri.xp3"), dir.path(), &ctx)
+            .unwrap_err();
+        assert!(matches!(err, VnforgeError::Cancelled), "got {err:?}");
+        let err = KirikiriAdapter
+            .repack_with(
+                &fixture("kirikiri.xp3"),
+                &TranslationMap::new(),
+                &dir.path().join("out.xp3"),
+                &ctx,
+            )
+            .unwrap_err();
+        assert!(matches!(err, VnforgeError::Cancelled), "got {err:?}");
+    }
+
+    #[test]
+    fn unpack_emits_one_progress_event_per_entry() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let ctx = OpContext {
+            progress: Some(std::sync::Arc::new(move |ev: ProgressEvent| {
+                sink.lock().unwrap().push(ev);
+            })),
+            ..OpContext::default()
+        };
+        let rep = KirikiriAdapter
+            .unpack_with(
+                &fixture("kirikiri.xp3"),
+                tempfile::tempdir().unwrap().path(),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(rep.files, 3);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), rep.files, "one event per entry");
+        assert!(events
+            .iter()
+            .all(|e| e.phase == ProgressPhase::Unpack && e.total == 3));
+        // rayon may deliver out of order — compare as sorted sets.
+        let mut names: Vec<String> = events.iter().filter_map(|e| e.entry.clone()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "data/bg.png".to_string(),
+                "first.ks".to_string(),
+                "readme.txt".to_string()
+            ]
+        );
+        let mut currents: Vec<usize> = events.iter().map(|e| e.current).collect();
+        currents.sort_unstable();
+        assert_eq!(currents, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn list_matches_index_and_read_entry_matches_unpack() {
+        let ctx = OpContext::default();
+        let entries = KirikiriAdapter
+            .list(&fixture("kirikiri.xp3"), &ctx)
+            .unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["first.ks", "data/bg.png", "readme.txt"]);
+        // first.ks is zlib-compressed in the fixture; bg.png is stored raw.
+        assert!(entries[0].uncompressed_size < entries[0].stored_size);
+        assert_eq!(entries[1].stored_size, 128);
+        assert_eq!(entries[1].uncompressed_size, entries[1].stored_size);
+        // Differential: read_entry bytes == what unpack writes to disk.
+        let dir = tempfile::tempdir().unwrap();
+        KirikiriAdapter
+            .unpack(&fixture("kirikiri.xp3"), dir.path())
+            .unwrap();
+        for e in &entries {
+            let bytes = KirikiriAdapter
+                .read_entry(&fixture("kirikiri.xp3"), e, &ctx)
+                .unwrap();
+            let on_disk = std::fs::read(dir.path().join(&e.name)).unwrap();
+            assert_eq!(bytes, on_disk, "read_entry != unpack output for {}", e.name);
+        }
+        // Unknown entry name → typed error, not a panic.
+        let ghost = FileEntry {
+            name: "nope.ks".into(),
+            offset: 0,
+            stored_size: 0,
+            uncompressed_size: 0,
+        };
+        assert!(KirikiriAdapter
+            .read_entry(&fixture("kirikiri.xp3"), &ghost, &ctx)
+            .is_err());
+    }
+
+    #[test]
+    fn protected_entry_decrypts_with_explicit_options() {
+        // The GUI path: keys via EngineOptions, no environment involved
+        // (the parallel env-mutating test cannot break this one).
+        let ctx = OpContext {
+            options: EngineOptions::new().with("VNFORGE_KIRIKIRI_CRYPT", "hash"),
+            ..OpContext::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let rep = KirikiriAdapter
+            .unpack_with(&fixture("kirikiri_protected.xp3"), dir.path(), &ctx)
+            .unwrap();
+        assert_eq!(rep.files, 2);
+        let raw = std::fs::read(dir.path().join("first.ks")).unwrap();
+        let (ks, _, _) = encoding_rs::SHIFT_JIS.decode(&raw);
+        assert!(ks.contains("こんにちは"), "decrypted script text: {ks:?}");
+    }
+
+    #[test]
+    fn open_handle_browses_without_reparse() {
+        let ctx = OpContext::default();
+        let handle = KirikiriAdapter
+            .open(&fixture("kirikiri.xp3"), &ctx)
+            .unwrap();
+        assert_eq!(handle.engine(), "kirikiri");
+        assert_eq!(handle.len(), 3);
+        // handle entries == list() (the delegated one-shot path)
+        assert_eq!(
+            handle.entries().to_vec(),
+            KirikiriAdapter
+                .list(&fixture("kirikiri.xp3"), &ctx)
+                .unwrap()
+        );
+        // handle reads == unpack output, by index and by name
+        let dir = tempfile::tempdir().unwrap();
+        KirikiriAdapter
+            .unpack(&fixture("kirikiri.xp3"), dir.path())
+            .unwrap();
+        for i in 0..handle.len() {
+            let bytes = handle.read_entry(i).unwrap();
+            let on_disk = std::fs::read(dir.path().join(&handle.entry(i).unwrap().name)).unwrap();
+            assert_eq!(bytes, on_disk, "handle read {i} != unpack output");
+        }
+        assert_eq!(handle.find("first.ks"), Some(0));
+        assert_eq!(
+            handle.read_by_name("first.ks").unwrap(),
+            std::fs::read(dir.path().join("first.ks")).unwrap()
+        );
+        // typed errors, never panics
+        assert!(handle.read_entry(99).is_err());
+        assert!(handle.read_by_name("ghost.ks").is_err());
+    }
+
+    #[test]
+    fn extract_text_emits_progress_and_honors_cancel() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let ctx = OpContext {
+            progress: Some(std::sync::Arc::new(move |ev: ProgressEvent| {
+                sink.lock().unwrap().push(ev);
+            })),
+            ..OpContext::default()
+        };
+        let entries = KirikiriAdapter
+            .extract_text_with(&fixture("kirikiri.xp3"), &ctx)
+            .unwrap();
+        assert!(!entries.is_empty());
+        let events = events.lock().unwrap();
+        // fixture has exactly one .ks script
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].phase, ProgressPhase::ExtractText);
+        assert_eq!(events[0].total, 1);
+        assert_eq!(events[0].entry.as_deref(), Some("first.ks"));
+        // cancelled token → typed Cancelled before any work
+        let cancelled = OpContext {
+            cancel: {
+                let t = CancelToken::new();
+                t.cancel();
+                t
+            },
+            ..OpContext::default()
+        };
+        let err = KirikiriAdapter
+            .extract_text_with(&fixture("kirikiri.xp3"), &cancelled)
+            .unwrap_err();
+        assert!(matches!(err, VnforgeError::Cancelled), "got {err:?}");
+    }
+
+    #[test]
+    fn capabilities_report_the_conditional_crypt_key() {
+        let caps = KirikiriAdapter.capabilities();
+        assert_eq!(caps.unpack, Support::Full);
+        assert_eq!(caps.repack, Support::Full);
+        assert_eq!(caps.extract_text, Support::Full);
+        assert_eq!(caps.required_keys.len(), 1);
+        let key = &caps.required_keys[0];
+        assert_eq!(key.name, "VNFORGE_KIRIKIRI_CRYPT");
+        assert_eq!(key.format, KeyFormat::Text);
+        assert!(key.description.contains("protect"), "{}", key.description);
+    }
+
     #[test]
     fn protected_env_flow_all_states() {
-        // 1. missing scheme → typed Engine error naming the env var.
+        // 1. missing scheme → typed MissingKey error naming the variable.
         std::env::remove_var("VNFORGE_KIRIKIRI_CRYPT");
         let err = KirikiriAdapter
             .unpack(
@@ -756,11 +1064,18 @@ mod tests {
             )
             .unwrap_err();
         match &err {
-            VnforgeError::Engine { engine, message } => {
+            VnforgeError::MissingKey {
+                engine, variable, ..
+            } => {
                 assert_eq!(*engine, "kirikiri");
-                assert!(message.contains("VNFORGE_KIRIKIRI_CRYPT"), "{message}");
+                assert_eq!(*variable, "VNFORGE_KIRIKIRI_CRYPT");
+                assert!(
+                    err.to_string().contains("VNFORGE_KIRIKIRI_CRYPT"),
+                    "{}",
+                    err
+                );
             }
-            other => panic!("expected Engine error, got {other:?}"),
+            other => panic!("expected MissingKey error, got {other:?}"),
         }
         // 2. unknown scheme name → typed Engine error.
         std::env::set_var("VNFORGE_KIRIKIRI_CRYPT", "not-a-scheme");

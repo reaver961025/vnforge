@@ -44,8 +44,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> VnforgeError {
@@ -123,7 +123,12 @@ impl<'a> MsbBitReader<'a> {
 
 /// Overlapped copy exactly like `Helper.CopyOverlapped` (the destination
 /// may overlap the source region).
-fn copy_overlapped(data: &mut [u8], mut src: usize, mut dst: usize, mut count: usize) -> Result<()> {
+fn copy_overlapped(
+    data: &mut [u8],
+    mut src: usize,
+    mut dst: usize,
+    mut count: usize,
+) -> Result<()> {
     if dst > src {
         while count > 0 {
             let step = std::cmp::min(dst - src, count);
@@ -155,14 +160,16 @@ fn lzw_uncompress(compressed: &[u8], final_size: usize) -> Result<Vec<u8>> {
             .read(token_width)
             .ok_or_else(|| bad(0, "lzw token", "end of stream"))?;
         match token {
-            0x100 => break,                        // end of input
-            0x101 => {                             // widen
+            0x100 => break, // end of input
+            0x101 => {
+                // widen
                 token_width += 1;
                 if token_width > 24 {
                     return Err(bad(0, "lzw width <= 24 bits", token_width.to_string()));
                 }
             }
-            0x102 => {                             // reset dictionary
+            0x102 => {
+                // reset dictionary
                 token_width = 9;
                 dict_offset = 0;
             }
@@ -181,7 +188,11 @@ fn lzw_uncompress(compressed: &[u8], final_size: usize) -> Result<Vec<u8>> {
                         // Referencing the entry created by the very token
                         // being resolved: the reference throws in the C#
                         // (Count goes negative); we make it a typed error.
-                        return Err(bad(0, "lzw back-reference with an end marker", "self-reference"));
+                        return Err(bad(
+                            0,
+                            "lzw back-reference with an end marker",
+                            "self-reference",
+                        ));
                     }
                     let src = dict[index];
                     let end = dict[index + 1];
@@ -314,13 +325,14 @@ fn parse_bin(data: &[u8]) -> Result<BinArchive> {
 
 /// Stored (on-disk) contents of an entry, terminator included.
 fn stored_contents<'a>(data: &'a [u8], e: &BinEntry) -> Result<&'a [u8]> {
-    data.get(e.contents_offset..e.contents_offset + e.contents_size).ok_or_else(|| {
-        bad(
-            e.contents_offset as u64,
-            "entry within file bounds",
-            "out of range",
-        )
-    })
+    data.get(e.contents_offset..e.contents_offset + e.contents_size)
+        .ok_or_else(|| {
+            bad(
+                e.contents_offset as u64,
+                "entry within file bounds",
+                "out of range",
+            )
+        })
 }
 
 /// Uncompressed contents (ACP-decoded when applicable, terminator kept for
@@ -474,6 +486,10 @@ impl EngineAdapter for EscudeAdapter {
         "escude"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
         if head.as_slice() == SIGNATURE_V2 {
@@ -498,7 +514,12 @@ impl EngineAdapter for EscudeAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_bin(&data)?;
         let mut files = 0usize;
@@ -519,7 +540,7 @@ impl EngineAdapter for EscudeAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_bin(&data)?;
         let mut out = Vec::new();
@@ -532,7 +553,13 @@ impl EngineAdapter for EscudeAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -580,9 +607,7 @@ impl EngineAdapter for EscudeAdapter {
         let names_len = data
             .len()
             .checked_sub(names_start)
-            .and_then(|v| v.checked_sub(
-                arc.entries.iter().map(|e| e.contents_size).sum::<usize>(),
-            ))
+            .and_then(|v| v.checked_sub(arc.entries.iter().map(|e| e.contents_size).sum::<usize>()))
             .ok_or_else(|| VnforgeError::engine("escude", "region size underflow"))?;
         let mut seed = arc.seed;
         let mut out = Vec::with_capacity(data.len());
@@ -633,7 +658,7 @@ mod tests {
         let script = std::fs::read(dir.path().join("script/ev01.s")).unwrap();
         assert!(script.starts_with(b"ESCR1_00"));
         assert!(script.ends_with(b"\x00")); // raw entries keep their terminator
-        // the ACP entry decodes to a script too
+                                            // the ACP entry decodes to a script too
         let acp_script = std::fs::read(dir.path().join("script/ev02.s")).unwrap();
         assert!(acp_script.starts_with(b"ESCR1_00"));
         let raw = std::fs::read(dir.path().join("data/bg01.png")).unwrap();
@@ -643,16 +668,16 @@ mod tests {
 
     #[test]
     fn extract_text_finds_escr_dialogue() {
-        let entries = EscudeAdapter
-            .extract_text(&fixture("escude.bin"))
-            .unwrap();
+        let entries = EscudeAdapter.extract_text(&fixture("escude.bin")).unwrap();
         // half-width kana mapped to full-width for display
         assert!(entries
             .iter()
             .any(|e| e.source.contains("夜の校舎で、少女は静かに歩いていた。")));
         assert!(entries.iter().any(|e| e.source.contains("ここはどこ")));
         // the ACP-stored script contributes too
-        assert!(entries.iter().any(|e| e.source.contains("セーブしますか？")));
+        assert!(entries
+            .iter()
+            .any(|e| e.source.contains("セーブしますか？")));
         assert!(entries.iter().any(|e| e.source == "はい"));
         assert!(entries
             .iter()
@@ -661,9 +686,7 @@ mod tests {
 
     #[test]
     fn translated_escr_roundtrips() {
-        let entries = EscudeAdapter
-            .extract_text(&fixture("escude.bin"))
-            .unwrap();
+        let entries = EscudeAdapter.extract_text(&fixture("escude.bin")).unwrap();
         let mut map = TranslationMap::new();
         for e in &entries {
             if e.source.contains("夜の校舎") {
@@ -718,7 +741,13 @@ mod tests {
         data[..8].copy_from_slice(SIGNATURE_V1);
         let err = parse_bin(&data).unwrap_err();
         assert!(
-            matches!(err, VnforgeError::Unsupported { engine: "escude", .. }),
+            matches!(
+                err,
+                VnforgeError::Unsupported {
+                    engine: "escude",
+                    ..
+                }
+            ),
             "{err}"
         );
     }

@@ -25,8 +25,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -54,7 +54,11 @@ fn inflate_raw(data: &[u8], expected: Option<usize>, offset: u64) -> Result<Vec<
         .map_err(|e| bad(offset, "raw DEFLATE stream", &e.to_string()))?;
     if let Some(n) = expected {
         if out.len() != n {
-            return Err(bad(offset, &format!("decompressed size {n}"), &out.len().to_string()));
+            return Err(bad(
+                offset,
+                &format!("decompressed size {n}"),
+                &out.len().to_string(),
+            ));
         }
     }
     Ok(out)
@@ -192,7 +196,13 @@ fn parse_pak(data: &[u8]) -> Result<(PakArc, Vec<(u64, u64)>)> {
     // Second pass: fill file offsets (re-walk to keep the tree order).
     let mut regions = Vec::new();
     let mut ipos = 0usize;
-    collect_regions(&index, &mut ipos, root_count as usize, data_off, &mut regions)?;
+    collect_regions(
+        &index,
+        &mut ipos,
+        root_count as usize,
+        data_off,
+        &mut regions,
+    )?;
     Ok((
         PakArc {
             nodes,
@@ -334,7 +344,11 @@ fn lua_read_lstring(chunk: &LuaChunk, pos: &mut usize) -> Result<Option<Vec<u8>>
 }
 
 /// Walk the proto tree; `strings` collects type-4 constants in order.
-fn lua_walk_protos(chunk: &LuaChunk, pos: &mut usize, strings: &mut Vec<LuaStrConst>) -> Result<()> {
+fn lua_walk_protos(
+    chunk: &LuaChunk,
+    pos: &mut usize,
+    strings: &mut Vec<LuaStrConst>,
+) -> Result<()> {
     lua_read_lstring(chunk, pos)?; // source name
     let _linedefined = lua_read_int(chunk, pos)?;
     let _lastline = lua_read_int(chunk, pos)?;
@@ -507,7 +521,11 @@ fn lua_rebuild_protos(
                 }
             }
             other => {
-                return Err(bad(*pos as u64, "constant type 0/1/3/4", &other.to_string()))
+                return Err(bad(
+                    *pos as u64,
+                    "constant type 0/1/3/4",
+                    &other.to_string(),
+                ))
             }
         }
     }
@@ -558,6 +576,10 @@ impl EngineAdapter for DebonosuAdapter {
         "debonosu"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 40);
         if head.starts_with(b"PAK\x00") && head.len() >= 40 {
@@ -568,7 +590,8 @@ impl EngineAdapter for DebonosuAdapter {
                 let root_count = u32::from_le_bytes(ext[8..12].try_into().unwrap());
                 let idx_u = u32::from_le_bytes(ext[12..16].try_into().unwrap());
                 let idx_c = u32::from_le_bytes(ext[16..20].try_into().unwrap());
-                if idx_rel >= 24 && idx_u > 0 && idx_c > 0 && root_count > 0 && root_count < 100_000 {
+                if idx_rel >= 24 && idx_u > 0 && idx_c > 0 && root_count > 0 && root_count < 100_000
+                {
                     return Some(Detection::certain(
                         "debonosu",
                         vec![format!(
@@ -581,7 +604,12 @@ impl EngineAdapter for DebonosuAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (arc, regions) = parse_pak(&data)?;
         let mut files = 0usize;
@@ -607,7 +635,7 @@ impl EngineAdapter for DebonosuAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let (arc, regions) = parse_pak(&data)?;
         let mut out = Vec::new();
@@ -644,7 +672,13 @@ impl EngineAdapter for DebonosuAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -792,11 +826,17 @@ mod tests {
         let data = std::fs::read(fixture("debonosu.pak")).unwrap();
         let mut bad_data = data.clone();
         bad_data[0] = b'X';
-        assert!(matches!(parse_pak(&bad_data), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_pak(&bad_data),
+            Err(VnforgeError::Parse { .. })
+        ));
         // bogus compressed index size
         let mut bad_idx = data.clone();
         bad_idx[16 + 16..16 + 20].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(matches!(parse_pak(&bad_idx), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_pak(&bad_idx),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -809,18 +849,34 @@ mod tests {
 
     #[test]
     fn extract_text_finds_dialogue() {
-        let entries = DebonosuAdapter.extract_text(&fixture("debonosu.pak")).unwrap();
-        let by_id = |id: &str| entries.iter().find(|e| e.id == id).map(|e| e.source.clone());
-        assert_eq!(by_id("script/script01.scb#1").as_deref(), Some("第一章　幕開け"));
+        let entries = DebonosuAdapter
+            .extract_text(&fixture("debonosu.pak"))
+            .unwrap();
+        let by_id = |id: &str| {
+            entries
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.source.clone())
+        };
+        assert_eq!(
+            by_id("script/script01.scb#1").as_deref(),
+            Some("第一章　幕開け")
+        );
         assert_eq!(
             by_id("script/script01.scb#3").as_deref(),
             Some("デボノスのテストセリフです。")
         );
-        assert_eq!(by_id("script/script01.scb#4").as_deref(), Some("二行目のセリフ。"));
+        assert_eq!(
+            by_id("script/script01.scb#4").as_deref(),
+            Some("二行目のセリフ。")
+        );
         assert_eq!(by_id("script/script02.scb#0").as_deref(), Some("進む"));
         assert_eq!(by_id("script/script02.scb#1").as_deref(), Some("戻る"));
         // code identifiers are exported too (reference behavior)
-        assert_eq!(by_id("script/script01.scb#0").as_deref(), Some("SCENE_START"));
+        assert_eq!(
+            by_id("script/script01.scb#0").as_deref(),
+            Some("SCENE_START")
+        );
     }
 
     #[test]
@@ -839,7 +895,10 @@ mod tests {
     #[test]
     fn translated_repack_loadable_and_translated() {
         let mut map = TranslationMap::new();
-        map.insert("script/script01.scb#3".into(), "翻訳済みのセリフです。".into());
+        map.insert(
+            "script/script01.scb#3".into(),
+            "翻訳済みのセリフです。".into(),
+        );
         map.insert("script/script02.scb#0".into(), "進む（訳）".into());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("new.pak");
@@ -870,7 +929,12 @@ mod tests {
             }
             ri += 1;
         }
-        let bytes = file_bytes(&std::fs::read(&out).unwrap(), &arc.nodes[readme], readme_region).unwrap();
+        let bytes = file_bytes(
+            &std::fs::read(&out).unwrap(),
+            &arc.nodes[readme],
+            readme_region,
+        )
+        .unwrap();
         assert_eq!(bytes, b"Debonosu free fixture - plain text entry");
     }
 }

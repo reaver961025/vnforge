@@ -26,8 +26,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -180,6 +180,17 @@ impl EngineAdapter for EdoireAdapter {
         "edoire"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Partial(
+                "none: text lives inside UnityFS asset bundles (out of scope)",
+            ),
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 8);
         if head.as_slice() == SIGNATURE {
@@ -197,7 +208,12 @@ impl EngineAdapter for EdoireAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_edoire(&data)?;
         let mut files = 0usize;
@@ -217,7 +233,7 @@ impl EngineAdapter for EdoireAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, _input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         // The scenario text lives inside the UnityFS asset bundles — the
         // Unity asset layer (DataPackTool) is out of scope per the roadmap's
         // Unity deprioritization; documented limitation, not guessed at.
@@ -225,7 +241,13 @@ impl EngineAdapter for EdoireAdapter {
         Ok(Vec::new())
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;

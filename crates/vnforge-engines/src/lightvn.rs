@@ -30,8 +30,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, EngineId, Result, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, EngineId, OpContext, Result, Support,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -40,8 +40,8 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
 
 const PASSWORD: &[u8; 25] = b"d6c5fKI3GgBWpZF3Tz6ia3kF0";
 const REVERSED_KEY: [u8; 25] = [
-    0x30, 0x46, 0x6B, 0x33, 0x61, 0x69, 0x36, 0x7A, 0x54, 0x33, 0x46, 0x5A, 0x70, 0x57, 0x42,
-    0x67, 0x47, 0x33, 0x49, 0x4B, 0x66, 0x35, 0x63, 0x36, 0x64,
+    0x30, 0x46, 0x6B, 0x33, 0x61, 0x69, 0x36, 0x7A, 0x54, 0x33, 0x46, 0x5A, 0x70, 0x57, 0x42, 0x67,
+    0x47, 0x33, 0x49, 0x4B, 0x66, 0x35, 0x63, 0x36, 0x64,
 ];
 
 /// Light.vnTools `XOR()` — applied in BOTH directions by the reference.
@@ -119,13 +119,21 @@ fn parse_zip(data: &[u8]) -> Result<ZipFile_> {
     let cd_size = le32(data, eocd + 12)? as usize;
     let cd_off = le32(data, eocd + 16)? as usize;
     if cd_off + cd_size > data.len() {
-        return Err(bad((eocd + 16) as u64, "central directory within file", "out of bounds"));
+        return Err(bad(
+            (eocd + 16) as u64,
+            "central directory within file",
+            "out of bounds",
+        ));
     }
     let mut members = Vec::with_capacity(count);
     let mut pos = cd_off;
     for _ in 0..count {
         if le32(data, pos)? != 0x0201_4B50 {
-            return Err(bad(pos as u64, "PK\\x01\\x02 central signature", "other bytes"));
+            return Err(bad(
+                pos as u64,
+                "PK\\x01\\x02 central signature",
+                "other bytes",
+            ));
         }
         let flags = le16(data, pos + 8)?;
         let method = le16(data, pos + 10)?;
@@ -222,7 +230,11 @@ fn crc32_byte(crc: u32, byte: u8) -> u32 {
     let idx = ((crc ^ byte as u32) & 0xFF) as usize;
     let mut c = idx as u32;
     for _ in 0..8 {
-        c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        c = if c & 1 != 0 {
+            0xEDB8_8320 ^ (c >> 1)
+        } else {
+            c >> 1
+        };
     }
     (crc >> 8) ^ c
 }
@@ -254,9 +266,7 @@ fn inflate_member(method: u16, bytes: &[u8], expected: u64) -> Result<Vec<u8>> {
 /// then decompression.
 fn member_payload(data: &[u8], m: &ZipMember, old_layout: bool) -> Result<Vec<u8>> {
     let off = member_data_off(data, m)?;
-    let end = off
-        + m.stored_size as usize
-        + if m.flags & 1 != 0 { 12 } else { 0 };
+    let end = off + m.stored_size as usize + if m.flags & 1 != 0 { 12 } else { 0 };
     let raw = data
         .get(off..end)
         .ok_or_else(|| bad(off as u64, "member stream", "out of bounds"))?;
@@ -359,6 +369,18 @@ impl EngineAdapter for LightVnAdapter {
         "lightvn"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Partial(
+                "documented limitation: the script format has no public \
+reference",
+            ),
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 4);
         let ext = path
@@ -389,7 +411,12 @@ impl EngineAdapter for LightVnAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let ext = input
             .extension()
@@ -432,14 +459,20 @@ impl EngineAdapter for LightVnAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, _input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         // Light.vn scripts have no public format reference (Light.vnTools
         // ships container/decrypt logic only); documented limitation.
         tracing::warn!("lightvn: script format undocumented; no text layer");
         Ok(Vec::new())
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -470,7 +503,14 @@ impl EngineAdapter for LightVnAdapter {
                 .get(off..end)
                 .ok_or_else(|| bad(off as u64, "member stream", "out of bounds"))?
                 .to_vec();
-            members.push((m.name.clone(), m.flags, m.method, m.crc, stored, m.uncompressed_size));
+            members.push((
+                m.name.clone(),
+                m.flags,
+                m.method,
+                m.crc,
+                stored,
+                m.uncompressed_size,
+            ));
         }
         let _ = old;
         let mut out = Vec::with_capacity(data.len());
@@ -600,9 +640,7 @@ mod tests {
         for fix in ["lightvn.dat", "lightvn_old.dat"] {
             let dir = tempfile::tempdir().unwrap();
             let out = dir.path().join("repacked.vndat");
-            LightVnAdapter
-                .repack(&fixture(fix), &map, &out)
-                .unwrap();
+            LightVnAdapter.repack(&fixture(fix), &map, &out).unwrap();
             let a = tempfile::tempdir().unwrap();
             let b = tempfile::tempdir().unwrap();
             LightVnAdapter.unpack(&fixture(fix), a.path()).unwrap();

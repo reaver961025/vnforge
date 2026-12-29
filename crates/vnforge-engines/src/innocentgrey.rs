@@ -35,8 +35,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, EngineId, Result, TextEncoding, TextEntry,
-    TranslationMap, UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, EngineId, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 use crate::innocentgrey_ops::{FieldKind, OPS};
@@ -129,11 +129,7 @@ fn parse_iga(data: &[u8]) -> Result<IgaArc> {
     while np < strb.len() {
         let v = read_vlq(strb, &mut np)?;
         if v > 0xFF {
-            return Err(bad(
-                (16 + np) as u64,
-                "name byte < 0x100",
-                &v.to_string(),
-            ));
+            return Err(bad((16 + np) as u64, "name byte < 0x100", &v.to_string()));
         }
         names.push(v as u8);
     }
@@ -153,7 +149,11 @@ fn parse_iga(data: &[u8]) -> Result<IgaArc> {
             names.len()
         };
         if nend > names.len() || nend < prev {
-            return Err(bad(16 + dp as u64, "name span within names", "out of bounds"));
+            return Err(bad(
+                16 + dp as u64,
+                "name span within names",
+                "out of bounds",
+            ));
         }
         let name = String::from_utf8_lossy(&names[prev..nend]).into_owned();
         entries.push(IgaEntry {
@@ -225,19 +225,16 @@ fn parse_script(data: &[u8]) -> Result<Vec<ScriptOp>> {
         let opsize = *data
             .get(pos + 1)
             .ok_or_else(|| bad(pos as u64 + 1, "opsize byte", "EOF"))?;
-        let def_index = OPS
-            .iter()
-            .position(|d| d.opcode == opcode)
-            .ok_or_else(|| {
-                bad(
-                    pos as u64,
-                    &format!(
-                        "an opcode of the published FLOWERS-era table \
+        let def_index = OPS.iter().position(|d| d.opcode == opcode).ok_or_else(|| {
+            bad(
+                pos as u64,
+                &format!(
+                    "an opcode of the published FLOWERS-era table \
                          (unknown opcode {opcode:#04x})"
-                    ),
-                    "undocumented opcode",
-                )
-            })?;
+                ),
+                "undocumented opcode",
+            )
+        })?;
         let def = &OPS[def_index];
         if opsize as usize != def.opsize() {
             return Err(bad(
@@ -270,7 +267,9 @@ fn parse_script(data: &[u8]) -> Result<Vec<ScriptOp>> {
         let fields_end = pos;
         let string = if let Some((sp, ss)) = strlen {
             let len = match ss {
-                1 => *data.get(sp).ok_or_else(|| bad(sp as u64, "u8 strlen", "EOF"))?
+                1 => *data
+                    .get(sp)
+                    .ok_or_else(|| bad(sp as u64, "u8 strlen", "EOF"))?
                     as usize,
                 2 => u16::from_le_bytes(
                     data.get(sp..sp + 2)
@@ -326,7 +325,9 @@ fn script_text(name: &str, data: &[u8], ops: &[ScriptOp]) -> Vec<TextEntry> {
         if !TEXT_OPS.contains(&def.opcode) {
             continue;
         }
-        let Some(bytes) = op_string(data, op) else { continue };
+        let Some(bytes) = op_string(data, op) else {
+            continue;
+        };
         let source = TextEncoding::ShiftJis.decode(bytes);
         if source.is_empty() {
             continue;
@@ -395,13 +396,10 @@ fn rebuild_script(
     let mut cursor = 0usize;
     for (op, tr) in ops.iter().zip(translations_for.iter()) {
         new_starts.push(cursor);
-        cursor += op.total_len
-            - op.string.map(|(_, l)| l).unwrap_or(0)
+        cursor += op.total_len - op.string.map(|(_, l)| l).unwrap_or(0)
             + tr.as_ref().map(|t| t.len()).unwrap_or(0);
     }
-    let old_start = |v: u32| -> Option<usize> {
-        ops.iter().position(|op| op.offset == v as usize)
-    };
+    let old_start = |v: u32| -> Option<usize> { ops.iter().position(|op| op.offset == v as usize) };
     // Phase B: emit.
     let mut out: Vec<u8> = Vec::with_capacity(cursor);
     for (i, op) in ops.iter().enumerate() {
@@ -417,8 +415,7 @@ fn rebuild_script(
             let val = tr.len() as u64;
             match ss {
                 1 => out[field_at..field_at + 1].copy_from_slice(&(val as u8).to_le_bytes()),
-                _ => out[field_at..field_at + 2]
-                    .copy_from_slice(&(val as u16).to_le_bytes()),
+                _ => out[field_at..field_at + 2].copy_from_slice(&(val as u16).to_le_bytes()),
             }
         }
         for lab in &op.labels {
@@ -488,6 +485,10 @@ impl EngineAdapter for InnocentGreyAdapter {
         "innocentgrey"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 4);
         if head.as_slice() == b"IGA0" {
@@ -506,7 +507,12 @@ impl EngineAdapter for InnocentGreyAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let (opened, base) = open(input)?;
         match opened {
             Input::Iga(arc, data) => {
@@ -533,10 +539,7 @@ impl EngineAdapter for InnocentGreyAdapter {
                     .map(|e| format!("{}\t{}\n", e.id, e.source))
                     .collect::<Vec<_>>()
                     .join("");
-                let dump_name = format!(
-                    "{}.export.txt",
-                    base.strip_suffix(".s").unwrap_or(&base)
-                );
+                let dump_name = format!("{}.export.txt", base.strip_suffix(".s").unwrap_or(&base));
                 write_entry(output_dir, &dump_name, &TextEncoding::Utf8.encode(&dump))?;
                 Ok(UnpackReport {
                     output_dir: output_dir.to_path_buf(),
@@ -548,7 +551,7 @@ impl EngineAdapter for InnocentGreyAdapter {
         }
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let (opened, _) = open(input)?;
         match opened {
             Input::Iga(arc, data) => {
@@ -572,7 +575,13 @@ impl EngineAdapter for InnocentGreyAdapter {
         }
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -622,9 +631,8 @@ impl EngineAdapter for InnocentGreyAdapter {
                 data_region.extend_from_slice(&stored);
                 fn_beg += e.name.len();
             }
-            let mut out = Vec::with_capacity(
-                16 + 8 + descs.len() + 8 + names_blob.len() + data_region.len(),
-            );
+            let mut out =
+                Vec::with_capacity(16 + 8 + descs.len() + 8 + names_blob.len() + data_region.len());
             out.extend_from_slice(&arc.header);
             write_vlq(&mut out, descs.len() as u64);
             out.extend_from_slice(&descs);
@@ -721,7 +729,10 @@ mod tests {
     #[test]
     fn rebuild_iga_translates_and_reloads() {
         let mut map = TranslationMap::new();
-        map.insert("001.s:0".into(), "白い花びらが、ひらりひらりと舞い落ちる。".into());
+        map.insert(
+            "001.s:0".into(),
+            "白い花びらが、ひらりひらりと舞い落ちる。".into(),
+        );
         map.insert("001.s:4".into(), "最初から全てを見る".into());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.iga");
@@ -744,17 +755,22 @@ mod tests {
         // the jmp label equals the sel_beg op start.
         let s1 = std::fs::read(u2.join("001.s")).unwrap();
         let ops = parse_script(&s1).unwrap();
-        let jmp = ops.iter().find(|o| OPS[o.def_index].opcode == 0x0D).unwrap();
-        let target = u32::from_le_bytes(
-            s1[jmp.labels[0]..jmp.labels[0] + 4].try_into().unwrap(),
-        ) as usize;
+        let jmp = ops
+            .iter()
+            .find(|o| OPS[o.def_index].opcode == 0x0D)
+            .unwrap();
+        let target =
+            u32::from_le_bytes(s1[jmp.labels[0]..jmp.labels[0] + 4].try_into().unwrap()) as usize;
         assert!(ops.iter().any(|o| o.offset == target));
     }
 
     #[test]
     fn rebuild_loose_script_translates() {
         let mut map = TranslationMap::new();
-        map.insert("innocentgrey.s:0".into(), "白い花びらが舞い落ちて、春を告げる。".into());
+        map.insert(
+            "innocentgrey.s:0".into(),
+            "白い花びらが舞い落ちて、春を告げる。".into(),
+        );
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.s");
         InnocentGreyAdapter

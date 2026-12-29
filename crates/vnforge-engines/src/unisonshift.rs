@@ -35,8 +35,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> VnforgeError {
@@ -152,7 +152,11 @@ fn parse_dat(data: &[u8]) -> Result<DatFile> {
     // non-zero (bytes 0x10..0x14 of the file).
     let encrypted = data.len() >= DAT_HEADER_LEN + 4 && le32(data, DAT_HEADER_LEN)? != 0;
     let body_raw = &data[DAT_HEADER_LEN..];
-    let body = if encrypted { dat_xor(body_raw, false) } else { body_raw.to_vec() };
+    let body = if encrypted {
+        dat_xor(body_raw, false)
+    } else {
+        body_raw.to_vec()
+    };
     let records = parse_dat_records(&body)?;
     Ok(DatFile {
         header,
@@ -163,7 +167,11 @@ fn parse_dat(data: &[u8]) -> Result<DatFile> {
 
 fn rebuild_dat(dat: &DatFile, texts: &dyn Fn(usize) -> Option<String>) -> Vec<u8> {
     let body = build_dat_records(&dat.records, texts);
-    let body = if dat.encrypted { dat_xor(&body, true) } else { body };
+    let body = if dat.encrypted {
+        dat_xor(&body, true)
+    } else {
+        body
+    };
     let mut out = dat.header.clone();
     out.extend_from_slice(&body);
     out
@@ -199,11 +207,7 @@ fn parse_pac(data: &[u8]) -> Result<Pac> {
         .checked_mul(PAC_ENTRY_LEN)
         .ok_or_else(|| VnforgeError::engine("unisonshift", "index size overflow"))?;
     if PAC_HEADER_LEN + index_len > data.len() {
-        return Err(bad(
-            PAC_HEADER_LEN as u64,
-            "index within file",
-            "truncated",
-        ));
+        return Err(bad(PAC_HEADER_LEN as u64, "index within file", "truncated"));
     }
     let mut entries = Vec::with_capacity(count);
     for i in 0..count {
@@ -257,6 +261,10 @@ impl EngineAdapter for UnisonShiftAdapter {
         "unisonshift"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 12);
         if head.len() >= 4 && &head[..4] == PAC_MAGIC {
@@ -286,7 +294,12 @@ impl EngineAdapter for UnisonShiftAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let pac = parse_pac(&data)?;
         let mut files = 0usize;
@@ -307,7 +320,7 @@ impl EngineAdapter for UnisonShiftAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let mut out = Vec::new();
         if data.len() >= 12 && &data[..12] == DAT_MAGIC {
@@ -329,7 +342,13 @@ impl EngineAdapter for UnisonShiftAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -533,6 +552,5 @@ mod tests {
             entry_bytes(&rebuilt, &pac2.entries[2]).unwrap(),
             entry_bytes(&orig, &orig_pac.entries[2]).unwrap()
         );
-    
-}
+    }
 }

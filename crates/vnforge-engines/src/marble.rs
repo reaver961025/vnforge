@@ -28,8 +28,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -72,10 +72,7 @@ fn read_cstr(data: &[u8], off: usize, len: usize) -> Result<(Vec<u8>, String)> {
     let region = data
         .get(off..off + len)
         .ok_or_else(|| bad(off as u64, "name region", "truncated"))?;
-    let nul = region
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(region.len());
+    let nul = region.iter().position(|&b| b == 0).unwrap_or(region.len());
     let name_bytes = &region[..nul];
     let text = vnforge_core::TextEncoding::ShiftJis.decode(name_bytes);
     Ok((region.to_vec(), text))
@@ -87,7 +84,10 @@ fn merge_name(region: &[u8], name: &str) -> String {
     let nul = region.iter().position(|&b| b == 0).unwrap_or(region.len());
     if region.len() > nul + 1 {
         let ext_bytes = &region[nul + 1..];
-        let ext_nul = ext_bytes.iter().position(|&b| b == 0).unwrap_or(ext_bytes.len());
+        let ext_nul = ext_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(ext_bytes.len());
         let ext = vnforge_core::TextEncoding::ShiftJis.decode(&ext_bytes[..ext_nul]);
         if !ext.is_empty() {
             let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
@@ -114,7 +114,10 @@ fn parse_index(
             break;
         }
         let name = if mg_gra {
-            format!("{}.bmp", base.rsplit_once('.').map_or(base.as_str(), |(s, _)| s))
+            format!(
+                "{}.bmp",
+                base.rsplit_once('.').map_or(base.as_str(), |(s, _)| s)
+            )
         } else {
             merge_name(&raw, &base)
         };
@@ -161,8 +164,8 @@ fn parse_mbl(path: &Path, data: &[u8]) -> Result<MblArc> {
         if !(8..=0x40).contains(&filename_len) || cnt == 0 || cnt > 0x00FF_FFFF {
             return Err(bad(0, "mg_gra header (len 8..0x40, sane count)", "invalid"));
         }
-        let entries =
-            parse_index(data, cnt, filename_len, 8, true).ok_or_else(|| bad(8, "mg_gra index", "invalid entries"))?;
+        let entries = parse_index(data, cnt, filename_len, 8, true)
+            .ok_or_else(|| bad(8, "mg_gra index", "invalid entries"))?;
         return Ok(MblArc {
             variant: Variant::MgGra(filename_len),
             entries,
@@ -181,20 +184,20 @@ fn parse_mbl(path: &Path, data: &[u8]) -> Result<MblArc> {
     }
     for (len, variant) in [(0x10u32, Variant::V1), (0x38, Variant::V2)] {
         if let Some(entries) = parse_index(data, count, len, 4, false) {
-            return Ok(MblArc {
-                variant,
-                entries,
-            });
+            return Ok(MblArc { variant, entries });
         }
     }
-    Err(bad(4, "a valid MBL index variant (v3/v1/v2)", "no variant parsed"))
+    Err(bad(
+        4,
+        "a valid MBL index variant (v3/v1/v2)",
+        "no variant parsed",
+    ))
 }
 
-fn key_from_env() -> Option<Vec<u8>> {
-    std::env::var("VNFORGE_MARBLE_KEY")
-        .ok()
+fn key_from_option(value: Option<&str>) -> Option<Vec<u8>> {
+    value
         .filter(|s| !s.is_empty())
-        .map(|s| vnforge_core::TextEncoding::ShiftJis.encode(&s))
+        .map(|s| vnforge_core::TextEncoding::ShiftJis.encode(s))
 }
 
 /// XOR with the key, or GARbro's keyless per-byte negation fallback.
@@ -214,7 +217,13 @@ fn is_script(archive_is_data: bool, name: &str) -> bool {
 }
 
 /// Decode an entry's stored bytes for extraction.
-fn decode_entry(data: &[u8], arc: &MblArc, path: &Path, e: &MblEntry) -> Result<Vec<u8>> {
+fn decode_entry(
+    data: &[u8],
+    arc: &MblArc,
+    path: &Path,
+    e: &MblEntry,
+    key: Option<&str>,
+) -> Result<Vec<u8>> {
     let stored = data
         .get(e.offset as usize..(e.offset + e.size) as usize)
         .ok_or_else(|| bad(e.offset, "entry slice", "out of bounds"))?;
@@ -236,7 +245,7 @@ fn decode_entry(data: &[u8], arc: &MblArc, path: &Path, e: &MblEntry) -> Result<
         return Ok(stored.to_vec());
     }
     if is_script(archive_is_data, &e.name) {
-        let key = key_from_env();
+        let key = key_from_option(key);
         if key.is_none() {
             tracing::warn!(
                 "marble: script `{}` decoded with the keyless negation fallback; set VNFORGE_MARBLE_KEY for keyed games",
@@ -250,7 +259,14 @@ fn decode_entry(data: &[u8], arc: &MblArc, path: &Path, e: &MblEntry) -> Result<
 
 /// Re-encode a decoded entry back to its stored form (scripts re-encrypt,
 /// mg_gra payloads that were compressed get re-deflated).
-fn encode_entry(blob: &[u8], arc: &MblArc, path: &Path, e: &MblEntry, stored_first: u8) -> Result<Vec<u8>> {
+fn encode_entry(
+    blob: &[u8],
+    arc: &MblArc,
+    path: &Path,
+    e: &MblEntry,
+    stored_first: u8,
+    key: Option<&str>,
+) -> Result<Vec<u8>> {
     let archive_is_data = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -269,7 +285,7 @@ fn encode_entry(blob: &[u8], arc: &MblArc, path: &Path, e: &MblEntry, stored_fir
         return Ok(blob.to_vec());
     }
     if is_script(archive_is_data, &e.name) {
-        return Ok(crypt(blob, key_from_env().as_deref()));
+        return Ok(crypt(blob, key_from_option(key).as_deref()));
     }
     Ok(blob.to_vec())
 }
@@ -279,6 +295,21 @@ pub struct MarbleAdapter;
 impl EngineAdapter for MarbleAdapter {
     fn id(&self) -> vnforge_core::EngineId {
         "marble"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Unsupported,
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_MARBLE_KEY",
+                description: "per-game XOR key (a Shift-JIS string), needed only \
+for encrypted variants; keyless entries fall back to GARbro's per-byte \
+negation",
+                format: KeyFormat::Text,
+            }],
+        }
     }
 
     fn probe(&self, path: &Path) -> Option<Detection> {
@@ -309,19 +340,26 @@ impl EngineAdapter for MarbleAdapter {
             return Some(Detection::heuristic(
                 "marble",
                 0.45,
-                vec![format!("`.`{ext}` archive with a valid Marble index variant")],
+                vec![format!(
+                    "`.`{ext}` archive with a valid Marble index variant"
+                )],
             ));
         }
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_mbl(input, &data)?;
         let mut files = 0usize;
         let mut total_bytes = 0u64;
         for e in &arc.entries {
-            let bytes = decode_entry(&data, &arc, input, e)?;
+            let bytes = decode_entry(&data, &arc, input, e, ctx.options.get("VNFORGE_MARBLE_KEY"))?;
             write_entry(output_dir, &e.name, &bytes)?;
             files += 1;
             total_bytes += bytes.len() as u64;
@@ -334,7 +372,7 @@ impl EngineAdapter for MarbleAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, _input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         // The .s script bytecode is not publicly documented (GARbro and the
         // toolkit decrypt but never parse it) — documented limitation.
         Err(VnforgeError::Unsupported {
@@ -343,7 +381,13 @@ impl EngineAdapter for MarbleAdapter {
         })
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -364,8 +408,16 @@ impl EngineAdapter for MarbleAdapter {
                 .get(e.offset as usize)
                 .copied()
                 .ok_or_else(|| bad(e.offset, "entry slice", "out of bounds"))?;
-            let decoded = decode_entry(&data, &arc, input, e)?;
-            blobs.push(encode_entry(&decoded, &arc, input, e, stored_first)?);
+            let decoded =
+                decode_entry(&data, &arc, input, e, ctx.options.get("VNFORGE_MARBLE_KEY"))?;
+            blobs.push(encode_entry(
+                &decoded,
+                &arc,
+                input,
+                e,
+                stored_first,
+                ctx.options.get("VNFORGE_MARBLE_KEY"),
+            )?);
         }
         let index_size = (8u64 + filename_len as u64) * arc.entries.len() as u64;
         let mut out = Vec::with_capacity(data.len());
@@ -486,7 +538,9 @@ mod tests {
             }
             Err(other) => panic!("unexpected error: {other}"),
         }
-        let adapter = reg.resolve(&fixture("marble_data.mbl"), Some("marble")).unwrap();
+        let adapter = reg
+            .resolve(&fixture("marble_data.mbl"), Some("marble"))
+            .unwrap();
         assert_eq!(adapter.id(), "marble");
     }
 
@@ -527,8 +581,9 @@ mod tests {
         std::env::set_var("VNFORGE_MARBLE_KEY", "marble_test_key");
         for (e1, e2) in arc1.entries.iter().zip(arc2.entries.iter()) {
             assert_eq!(e1.name, e2.name);
-            let b1 = decode_entry(&original, &arc1, Path::new("marble_data.mbl"), e1).unwrap();
-            let b2 = decode_entry(&rebuilt, &arc2, Path::new("marble_data.mbl"), e2).unwrap();
+            let b1 =
+                decode_entry(&original, &arc1, Path::new("marble_data.mbl"), e1, None).unwrap();
+            let b2 = decode_entry(&rebuilt, &arc2, Path::new("marble_data.mbl"), e2, None).unwrap();
             assert_eq!(b1, b2, "entry {}", e1.name);
         }
         std::env::remove_var("VNFORGE_MARBLE_KEY");

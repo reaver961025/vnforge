@@ -42,8 +42,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, EngineId, Result, TextEncoding, TextEntry,
-    TranslationMap, UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, EngineId, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 use crate::circus_tables::{ScriptInfo, SCRIPT_INFOS};
@@ -252,10 +252,7 @@ fn parse_mes(data: &[u8]) -> Result<MesScript> {
         } else {
             return Err(bad(
                 (asmbin_off + off) as u64,
-                &format!(
-                    "opcode {op:#04x} inside a section of game `{}`",
-                    info.name
-                ),
+                &format!("opcode {op:#04x} inside a section of game `{}`", info.name),
                 "outside every section",
             ));
         };
@@ -333,8 +330,7 @@ fn token_string<'a>(script: &'a MesScript, t: &'a Token) -> &'a [u8] {
 /// Is this token's string exported (encstr, or a plain string opcode in
 /// the per-game opstrs list)?
 fn is_text_token(script: &MesScript, t: &Token) -> bool {
-    t.kind == Kind::EncStr
-        || (t.kind == Kind::String && script.info.opstrs.contains(&t.opcode))
+    t.kind == Kind::EncStr || (t.kind == Kind::String && script.info.opstrs.contains(&t.opcode))
 }
 
 fn text_entries(script: &MesScript) -> Vec<TextEntry> {
@@ -345,7 +341,9 @@ fn text_entries(script: &MesScript) -> Vec<TextEntry> {
         }
         let raw = token_string(script, t);
         let plain: Vec<u8> = if t.kind == Kind::EncStr {
-            raw.iter().map(|&b| b.wrapping_add(script.info.enckey)).collect()
+            raw.iter()
+                .map(|&b| b.wrapping_add(script.info.enckey))
+                .collect()
         } else {
             raw.to_vec()
         };
@@ -375,18 +373,30 @@ impl EngineAdapter for CircusAdapter {
         "circus"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         if path.extension().and_then(|e| e.to_str()) == Some("mes") {
             return Some(Detection::heuristic(
                 "circus",
                 0.35,
-                vec!["`.mes` Circus/Mes script naming (per-game version token validated on parse)".into()],
+                vec![
+                    "`.mes` Circus/Mes script naming (per-game version token validated on parse)"
+                        .into(),
+                ],
             ));
         }
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let script = parse_mes(&data)?;
         // A .mes script has no nested resources: re-emit it verbatim and
@@ -411,13 +421,19 @@ impl EngineAdapter for CircusAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let script = parse_mes(&data)?;
         Ok(text_entries(&script))
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -438,7 +454,12 @@ fn rebuild_with_raw(
 ) -> Result<Vec<u8>> {
     let body_labels = LabelsAndBody::build(script, translations)?;
     let mut out = raw[..script.asmbin_off].to_vec();
-    for (i, v) in body_labels.labels.iter().take(body_labels.touched).enumerate() {
+    for (i, v) in body_labels
+        .labels
+        .iter()
+        .take(body_labels.touched)
+        .enumerate()
+    {
         let at = script.labels_at + i * 4;
         if at + 4 > script.asmbin_off {
             return Err(VnforgeError::engine(
@@ -554,15 +575,35 @@ mod tests {
         assert_eq!(script.labels_at, 8);
         // 6 tokens, labels anchored by the two 0x03/0x04 opcodes
         assert_eq!(script.tokens.len(), 6);
-        assert_eq!(script.labels[0] as usize, script.tokens[0].offset + script.tokens[0].length);
-        assert_eq!(script.labels[1] as usize, script.tokens[3].offset + script.tokens[3].length);
+        assert_eq!(
+            script.labels[0] as usize,
+            script.tokens[0].offset + script.tokens[0].length
+        );
+        assert_eq!(
+            script.labels[1] as usize,
+            script.tokens[3].offset + script.tokens[3].length
+        );
     }
 
     #[test]
     fn extract_text_finds_dialogue() {
         for (fix, want) in [
-            ("circus.mes", vec!["最初から始める", "「おはよう」と彼女は言った。", "風の音だけが響いている。"]),
-            ("circus2.mes", vec!["物語のはじまりに戻る", "「また会えたね」と笑う。", "白い雪が積もっている。"]),
+            (
+                "circus.mes",
+                vec![
+                    "最初から始める",
+                    "「おはよう」と彼女は言った。",
+                    "風の音だけが響いている。",
+                ],
+            ),
+            (
+                "circus2.mes",
+                vec![
+                    "物語のはじまりに戻る",
+                    "「また会えたね」と笑う。",
+                    "白い雪が積もっている。",
+                ],
+            ),
         ] {
             let entries = CircusAdapter.extract_text(&fixture(fix)).unwrap();
             let sources: Vec<&str> = entries.iter().map(|e| e.source.as_str()).collect();
@@ -618,7 +659,10 @@ mod tests {
         let script = parse_mes(&data).unwrap();
         let entries = text_entries(&script);
         let mut map = TranslationMap::new();
-        map.insert(entries[1].id.clone(), "「おはよう」と彼女は言った。ね、".into());
+        map.insert(
+            entries[1].id.clone(),
+            "「おはよう」と彼女は言った。ね、".into(),
+        );
         map.insert(entries[2].id.clone(), "そよ風が森を渡っていく。".into());
         let rebuilt = rebuild_with_raw(&script, &data, &map).unwrap();
         // Re-parse: same game, translated text present, labels valid.
@@ -640,8 +684,14 @@ mod tests {
         let script = parse_mes(&data).unwrap();
         let entries = text_entries(&script);
         let mut map = TranslationMap::new();
-        map.insert(entries[0].id.clone(), "物語のはじまりの、そのまたはじまりに戻る".into());
-        map.insert(entries[2].id.clone(), "白い雪がいくらも積もっている。".into());
+        map.insert(
+            entries[0].id.clone(),
+            "物語のはじまりの、そのまたはじまりに戻る".into(),
+        );
+        map.insert(
+            entries[2].id.clone(),
+            "白い雪がいくらも積もっている。".into(),
+        );
         let rebuilt = rebuild_with_raw(&script, &data, &map).unwrap();
         let script2 = parse_mes(&rebuilt).unwrap();
         let entries2 = text_entries(&script2);

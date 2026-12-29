@@ -52,8 +52,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> VnforgeError {
@@ -209,7 +209,8 @@ fn parse_whale_versioned(data: &[u8], v: TableVersion) -> Result<Whale> {
         let ty_off = base + v.hash_len();
         let ty_byte = *data
             .get(ty_off)
-            .ok_or_else(|| bad(ty_off as u64, "entry type byte", "EOF"))? ^ (hash & 0xFF) as u8;
+            .ok_or_else(|| bad(ty_off as u64, "entry type byte", "EOF"))?
+            ^ (hash & 0xFF) as u8;
         let offset = read_field(ty_off + 1)? ^ low;
         let size_compressed = read_field(ty_off + 5)? ^ low;
         let size_original = read_field(ty_off + 9)? ^ low;
@@ -217,9 +218,7 @@ fn parse_whale_versioned(data: &[u8], v: TableVersion) -> Result<Whale> {
             0 => EntryType::Plain,
             1 => EntryType::Obfuscated,
             2 => EntryType::Script,
-            other => {
-                return Err(bad(ty_off as u64, "entry type 0..=2", other.to_string()))
-            }
+            other => return Err(bad(ty_off as u64, "entry type 0..=2", other.to_string())),
         };
         // NOTE: offsets/sizes of non-script entries also XOR with
         // name-derived bytes (`transform_entry`), which the parse cannot
@@ -239,35 +238,43 @@ fn parse_whale_versioned(data: &[u8], v: TableVersion) -> Result<Whale> {
     })
 }
 
-/// Resolve the script XOR key from the environment (title preferred).
-/// The title hash is version-dependent (CRC-64 in v2, CRC-32 in v1).
-fn script_key_from_env(version: TableVersion) -> Result<u64> {
-    if let Ok(title) = std::env::var("VNFORGE_WHALE_TITLE") {
-        let bytes = TextEncoding::ShiftJis.encode(&title);
+/// Resolve the script XOR key from the `VNFORGE_WHALE_TITLE` /
+/// `VNFORGE_WHALE_SCRIPT_HASH` options (title preferred; already resolved
+/// from the OpContext). The title hash is version-dependent (CRC-64 in
+/// v2, CRC-32 in v1).
+fn script_key_from_options(
+    version: TableVersion,
+    title: Option<&str>,
+    hash: Option<&str>,
+) -> Result<u64> {
+    if let Some(title) = title {
+        let bytes = TextEncoding::ShiftJis.encode(title);
         return Ok(match version {
             TableVersion::V1 => crc32(&bytes) as u64,
             TableVersion::V2 => crc64(&bytes),
         });
     }
-    if let Ok(hex) = std::env::var("VNFORGE_WHALE_SCRIPT_HASH") {
+    if let Some(hex) = hash {
         let h = hex.trim().replace("0x", "");
         if let Ok(v) = u64::from_str_radix(&h, 16) {
             return Ok(v);
         }
     }
-    Err(VnforgeError::engine(
+    Err(VnforgeError::missing_key(
         "whale",
-        "script entries need the per-game key: set VNFORGE_WHALE_TITLE (the game \
-         title, CRC'd as CP932 — CRC-64 in v2 archives, CRC-32 in v1) or \
+        "VNFORGE_WHALE_TITLE",
+        "script entries need the per-game key: the game title (CRC'd as \
+         CP932 — CRC-64 in v2 archives, CRC-32 in v1), or an explicit \
          VNFORGE_WHALE_SCRIPT_HASH (hex)",
     ))
 }
 
-/// The reference's name→hash map from a `.lst` file.
-fn names_from_env(version: TableVersion) -> HashMap<u64, String> {
+/// The reference's name-to-hash map from the `.lst` file named by the
+/// `VNFORGE_WHALE_NAMES` option (already resolved from the OpContext).
+fn names_from_options(version: TableVersion, path: Option<&str>) -> HashMap<u64, String> {
     let mut map = HashMap::new();
-    if let Ok(path) = std::env::var("VNFORGE_WHALE_NAMES") {
-        if let Ok(content) = std::fs::read_to_string(&path) {
+    if let Some(path) = path {
+        if let Ok(content) = std::fs::read_to_string(path) {
             for line in content.lines() {
                 let name = line.trim();
                 if name.is_empty() {
@@ -328,17 +335,12 @@ fn script_xor(content: &mut [u8], key: u32) {
 }
 
 fn stored_bytes<'a>(data: &'a [u8], e: &WhaleEntry) -> Result<&'a [u8]> {
-    data.get(e.offset as usize..e.offset as usize + e.size_compressed as usize).ok_or_else(|| {
-        bad(e.offset as u64, "entry within file bounds", "out of range")
-    })
+    data.get(e.offset as usize..e.offset as usize + e.size_compressed as usize)
+        .ok_or_else(|| bad(e.offset as u64, "entry within file bounds", "out of range"))
 }
 
 /// Decompressed contents of an entry (all key material already resolved).
-fn entry_contents(
-    data: &[u8],
-    e: &WhaleEntry,
-    script_hash: Option<u64>,
-) -> Result<Vec<u8>> {
+fn entry_contents(data: &[u8], e: &WhaleEntry, script_hash: Option<u64>) -> Result<Vec<u8>> {
     let blob = stored_bytes(data, e)?;
     match e.ty {
         EntryType::Plain => Ok(blob.to_vec()),
@@ -402,7 +404,9 @@ fn script_entry_id(w: &Whale, index: usize) -> String {
 
 fn is_japanese_char(c: char) -> bool {
     let u = c as u32;
-    (0x3000..=0x30FF).contains(&u) || (0x4E00..=0x9FFF).contains(&u) || (0xFF00..=0xFFEF).contains(&u)
+    (0x3000..=0x30FF).contains(&u)
+        || (0x4E00..=0x9FFF).contains(&u)
+        || (0xFF00..=0xFFEF).contains(&u)
 }
 
 fn contains_japanese(s: &str) -> bool {
@@ -485,7 +489,9 @@ fn message_pieces(slice: &str, at_line_start: bool, suffix_base: &str) -> Vec<Pi
             text: msg.to_string(),
             prepend_space: at_line_start && name.is_none(),
         }));
-        pieces.push(Piece::Lit(rest[open_ch.len_utf8() + msg.len()..].to_string()));
+        pieces.push(Piece::Lit(
+            rest[open_ch.len_utf8() + msg.len()..].to_string(),
+        ));
         return pieces;
     }
     // fallback: name parsed but the message is not bracket-shaped —
@@ -696,6 +702,35 @@ impl EngineAdapter for WhaleAdapter {
         "whale"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Full,
+            required_keys: vec![
+                KeySpec {
+                    name: "VNFORGE_WHALE_TITLE",
+                    description: "game title for the script XOR-key hash \
+(CRC-64 in v2, CRC-32 in v1), needed only for archives with type-2 \
+scripts",
+                    format: KeyFormat::Text,
+                },
+                KeySpec {
+                    name: "VNFORGE_WHALE_SCRIPT_HASH",
+                    description: "explicit u64 script-key hash, the \
+alternative to VNFORGE_WHALE_TITLE",
+                    format: KeyFormat::HexBytes,
+                },
+                KeySpec {
+                    name: "VNFORGE_WHALE_NAMES",
+                    description: "path to a `.lst` name-to-hash list, needed \
+only for v1 archives with type-1 name-block obfuscation",
+                    format: KeyFormat::FilePath,
+                },
+            ],
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         // No magic: structural validation (XOR'd count + table fields
         // within bounds) is the signature — both table generations.
@@ -722,13 +757,21 @@ impl EngineAdapter for WhaleAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
+        let title = ctx.options.get("VNFORGE_WHALE_TITLE");
+        let hash = ctx.options.get("VNFORGE_WHALE_SCRIPT_HASH");
+        let names_path = ctx.options.get("VNFORGE_WHALE_NAMES");
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let whale = parse_whale(&data)?;
-        let names = names_from_env(whale.version);
+        let names = names_from_options(whale.version, names_path);
         let needs_scripts = whale.entries.iter().any(|e| e.ty == EntryType::Script);
         let script_hash = if needs_scripts {
-            Some(script_key_from_env(whale.version)?)
+            Some(script_key_from_options(whale.version, title, hash)?)
         } else {
             None
         };
@@ -793,12 +836,14 @@ impl EngineAdapter for WhaleAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
+        let title = ctx.options.get("VNFORGE_WHALE_TITLE");
+        let hash = ctx.options.get("VNFORGE_WHALE_SCRIPT_HASH");
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let whale = parse_whale(&data)?;
         let mut out = Vec::new();
         let script_hash = if whale.entries.iter().any(|e| e.ty == EntryType::Script) {
-            Some(script_key_from_env(whale.version)?)
+            Some(script_key_from_options(whale.version, title, hash)?)
         } else {
             None
         };
@@ -828,16 +873,25 @@ impl EngineAdapter for WhaleAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
+        let title = ctx.options.get("VNFORGE_WHALE_TITLE");
+        let hash = ctx.options.get("VNFORGE_WHALE_SCRIPT_HASH");
+        let names_path = ctx.options.get("VNFORGE_WHALE_NAMES");
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
         }
         let whale = parse_whale(&data)?;
-        let names = names_from_env(whale.version);
+        let names = names_from_options(whale.version, names_path);
         let script_hash = if whale.entries.iter().any(|e| e.ty == EntryType::Script) {
-            Some(script_key_from_env(whale.version)?)
+            Some(script_key_from_options(whale.version, title, hash)?)
         } else {
             None
         };
@@ -942,7 +996,6 @@ impl EngineAdapter for WhaleAdapter {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1032,9 +1085,11 @@ mod tests {
         std::env::remove_var("VNFORGE_WHALE_NAMES");
         std::env::remove_var("VNFORGE_WHALE_TITLE");
         assert_eq!(rep.files, 3);
-        let script = std::fs::read(
-            dir.path().join(format!("{:05}_{:016x}.script", 0, rep_hash(0))),
-        )
+        let script = std::fs::read(dir.path().join(format!(
+            "{:05}_{:016x}.script",
+            0,
+            rep_hash(0)
+        )))
         .unwrap();
         assert!(script.starts_with(b"*scene01"));
         assert!(TextEncoding::ShiftJis.decode(&script).contains("夜の校舎"));
@@ -1073,9 +1128,7 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("VNFORGE_WHALE_TITLE", "vnforge whale fixture");
         std::env::remove_var("VNFORGE_WHALE_SCRIPT_HASH");
-        let entries = WhaleAdapter
-            .extract_text(&fixture("whale.dat"))
-            .unwrap();
+        let entries = WhaleAdapter.extract_text(&fixture("whale.dat")).unwrap();
         std::env::remove_var("VNFORGE_WHALE_TITLE");
         // message line with name
         assert!(entries.iter().any(|e| {
@@ -1106,7 +1159,7 @@ mod tests {
             .unwrap_err();
         std::env::remove_var("VNFORGE_WHALE_NAMES");
         assert!(
-            matches!(&err, VnforgeError::Engine { message, .. } if message.contains("VNFORGE_WHALE_TITLE")),
+            matches!(&err, VnforgeError::MissingKey { variable, .. } if *variable == "VNFORGE_WHALE_TITLE"),
             "{err}"
         );
     }
@@ -1154,9 +1207,7 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("VNFORGE_WHALE_TITLE", "vnforge whale fixture");
         std::env::remove_var("VNFORGE_WHALE_SCRIPT_HASH");
-        let entries = WhaleAdapter
-            .extract_text(&fixture("whale.dat"))
-            .unwrap();
+        let entries = WhaleAdapter.extract_text(&fixture("whale.dat")).unwrap();
         let mut map = TranslationMap::new();
         for e in &entries {
             if e.source.contains("夜の校舎") {

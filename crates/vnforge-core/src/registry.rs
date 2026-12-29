@@ -101,7 +101,7 @@ impl RegistryBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EngineId, TextEntry, TranslationMap, UnpackReport};
+    use crate::{Capabilities, EngineId, OpContext, TextEntry, TranslationMap, UnpackReport};
 
     struct StubEngine(&'static str, f32);
     impl EngineAdapter for StubEngine {
@@ -115,13 +115,16 @@ mod tests {
                 evidence: vec!["stub".into()],
             })
         }
-        fn unpack(&self, _: &Path, _: &Path) -> Result<UnpackReport> {
+        fn unpack_with(&self, _: &Path, _: &Path, _: &OpContext) -> Result<UnpackReport> {
             unreachable!()
         }
-        fn extract_text(&self, _: &Path) -> Result<Vec<TextEntry>> {
+        fn extract_text_with(&self, _: &Path, _: &OpContext) -> Result<Vec<TextEntry>> {
             unreachable!()
         }
-        fn repack(&self, _: &Path, _: &TranslationMap, _: &Path) -> Result<()> {
+        fn repack_with(&self, _: &Path, _: &TranslationMap, _: &Path, _: &OpContext) -> Result<()> {
+            unreachable!()
+        }
+        fn capabilities(&self) -> Capabilities {
             unreachable!()
         }
     }

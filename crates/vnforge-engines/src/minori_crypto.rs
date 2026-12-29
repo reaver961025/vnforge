@@ -20,9 +20,24 @@ use vnforge_core::{Result, VnforgeError};
 include!("blowfish_sboxes.rs");
 
 const P_INIT: [u32; 18] = [
-    0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344, 0xa409_3822, 0x299f_31d0,
-    0x082e_fa98, 0xec4e_6c89, 0x4528_21e6, 0x38d0_1377, 0xbe54_66cf, 0x34e9_0c6c,
-    0xc0ac_29b7, 0xc97c_50dd, 0x3f84_d5b5, 0xb547_0917, 0x9216_d5d9, 0x8979_fb1b,
+    0x243f_6a88,
+    0x85a3_08d3,
+    0x1319_8a2e,
+    0x0370_7344,
+    0xa409_3822,
+    0x299f_31d0,
+    0x082e_fa98,
+    0xec4e_6c89,
+    0x4528_21e6,
+    0x38d0_1377,
+    0xbe54_66cf,
+    0x34e9_0c6c,
+    0xc0ac_29b7,
+    0xc97c_50dd,
+    0x3f84_d5b5,
+    0xb547_0917,
+    0x9216_d5d9,
+    0x8979_fb1b,
 ];
 
 /// Standard Blowfish (fuckpaz `blowfish.h`); ECB over 8-byte blocks.
@@ -118,8 +133,7 @@ impl Blowfish {
         for b in 0..blocks {
             let off = b * 8;
             let xl = u32::from_le_bytes(data[off..off + 4].try_into().unwrap_or([0u8; 4]));
-            let xr =
-                u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap_or([0u8; 4]));
+            let xr = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap_or([0u8; 4]));
             let (l, r) = if encrypt {
                 self.encipher(xl, xr)
             } else {
@@ -137,7 +151,11 @@ pub fn crc32(data: &[u8]) -> u32 {
     for (n, slot) in table.iter_mut().enumerate() {
         let mut c = n as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *slot = c;
     }

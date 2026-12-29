@@ -41,8 +41,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, EngineId, Result, TextEncoding, TextEntry,
-    TranslationMap, UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, EngineId, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -74,9 +74,7 @@ fn lcg_key() -> [u8; 256] {
     let mut out = [0u8; 256];
     for chunk in out.chunks_exact_mut(4) {
         chunk.copy_from_slice(&state.to_le_bytes());
-        state = state
-            .wrapping_mul(0x41C6_4E6D)
-            .wrapping_add(0x3039);
+        state = state.wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
     }
     out
 }
@@ -177,7 +175,11 @@ fn parse_gsce(data: &[u8]) -> Result<Gsce<'_>> {
     }
     let encoding = le16(data, 8)?;
     if encoding != 1 && encoding != 2 {
-        return Err(bad(8, "encoding flag 1 (UTF-16) or 2 (SJIS)", &encoding.to_string()));
+        return Err(bad(
+            8,
+            "encoding flag 1 (UTF-16) or 2 (SJIS)",
+            &encoding.to_string(),
+        ));
     }
     let text_span = le32(data, 0x1C)? as usize;
     if text_span == 0 || text_span > data.len() {
@@ -247,14 +249,23 @@ fn entry_text(g: &Gsce, e: &PoolEntry) -> TextEntry {
             "pool id {} ({} bytes, {})",
             e.id,
             e.str_len,
-            if g.encoding == 1 { "UTF-16LE" } else { "Shift-JIS" }
+            if g.encoding == 1 {
+                "UTF-16LE"
+            } else {
+                "Shift-JIS"
+            }
         )),
         encoding,
     }
 }
 
 /// Rebuild the payload with translated pool entries.
-fn rebuild_gsce(g: &Gsce, entries: &[PoolEntry], tail_start: usize, translations: &TranslationMap) -> Result<Vec<u8>> {
+fn rebuild_gsce(
+    g: &Gsce,
+    entries: &[PoolEntry],
+    tail_start: usize,
+    translations: &TranslationMap,
+) -> Result<Vec<u8>> {
     let encoding = if g.encoding == 1 {
         TextEncoding::Utf16Le
     } else {
@@ -334,6 +345,10 @@ impl EngineAdapter for GxcAdapter {
         "gxc"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 4);
         if head.as_slice() == MAGIC {
@@ -352,7 +367,12 @@ impl EngineAdapter for GxcAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let crpt = parse_crpt(&data)?;
         // Validate the decrypted payload is a GSCE script before writing.
@@ -371,7 +391,7 @@ impl EngineAdapter for GxcAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let crpt = parse_crpt(&data)?;
         let g = parse_gsce(&crpt.plain)?;
@@ -379,7 +399,13 @@ impl EngineAdapter for GxcAdapter {
         Ok(entries.iter().map(|e| entry_text(&g, e)).collect())
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -422,10 +448,13 @@ mod tests {
         let pool_start = crpt.plain.len() - g.text_span;
         let consumed: usize = entries.iter().map(|e| 8 + e.str_len).sum();
         assert_eq!(tail_start, pool_start + consumed);
-        assert_eq!(&crpt.plain[tail_start..tail_start + 8], &{
-            let mut v = vec![(-1i32).to_le_bytes(), 0u32.to_le_bytes()];
-            v.concat()
-        }[..]);
+        assert_eq!(
+            &crpt.plain[tail_start..tail_start + 8],
+            &{
+                let mut v = vec![(-1i32).to_le_bytes(), 0u32.to_le_bytes()];
+                v.concat()
+            }[..]
+        );
     }
 
     #[test]
@@ -454,7 +483,9 @@ mod tests {
         assert!(sources.contains(&"「今日も平和だね」と彼女が笑う。"));
         assert!(sources.contains(&"選択肢：助太刀する"));
         // ids are the stored pool ids
-        assert!(entries.iter().any(|e| e.id == "3" && e.source == "選択肢：様子を見る"));
+        assert!(entries
+            .iter()
+            .any(|e| e.id == "3" && e.source == "選択肢：様子を見る"));
     }
 
     #[test]
@@ -477,9 +508,7 @@ mod tests {
         map.insert("2".into(), "選択肢：助太刀を申し出る".into());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.sce");
-        GxcAdapter
-            .repack(&fixture("gxc.sce"), &map, &out)
-            .unwrap();
+        GxcAdapter.repack(&fixture("gxc.sce"), &map, &out).unwrap();
         // Reload: decrypts and re-parses through the same pipeline.
         let entries = GxcAdapter.extract_text(&out).unwrap();
         let sources: Vec<&str> = entries.iter().map(|e| e.source.as_str()).collect();

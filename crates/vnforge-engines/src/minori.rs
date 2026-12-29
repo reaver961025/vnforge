@@ -43,8 +43,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, EngineId, Result, TextEncoding, TextEntry,
-    TranslationMap, UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, EngineId, KeyFormat, KeySpec, OpContext,
+    Result, Support, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 use crate::minori_crypto::{self as mc, Blowfish};
@@ -54,11 +54,12 @@ fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
     VnforgeError::parse(offset, expected, found)
 }
 
-/// Read the game selector; typed error names the variable (the
-/// nscripter/reallive pattern).
-fn game_from_env() -> Result<&'static GameInfo> {
-    match std::env::var("VNFORGE_MINORI_GAME") {
-        Ok(sel) => game_by_selector(&sel).ok_or_else(|| {
+/// Resolve the game selector from the `VNFORGE_MINORI_GAME` option
+/// (already resolved from the OpContext); a missing key is the typed
+/// MissingKey error (the nscripter/reallive pattern).
+fn game_from_option(value: Option<&str>) -> Result<&'static GameInfo> {
+    match value {
+        Some(sel) => game_by_selector(sel).ok_or_else(|| {
             VnforgeError::engine(
                 "minori",
                 format!(
@@ -67,10 +68,12 @@ fn game_from_env() -> Result<&'static GameInfo> {
                 ),
             )
         }),
-        Err(_) => Err(VnforgeError::engine(
+        None => Err(VnforgeError::missing_key(
             "minori",
-            "encrypted PAZ archives need the per-game key table; set VNFORGE_MINORI_GAME \
-             (MinoriEngine-Arch index 0..25 or a name fragment, e.g. `1` or `ef - the latter tale`)",
+            "VNFORGE_MINORI_GAME",
+            "encrypted PAZ archives need the per-game key table: the \
+             MinoriEngine-Arch index 0..25 or a name fragment, e.g. `1` or \
+             `ef - the latter tale`",
         )),
     }
 }
@@ -126,7 +129,11 @@ fn parse_paz(data: &[u8], keys: &KeyInfo, is_mov: bool) -> Result<PazArc> {
     let spread = u32::from_ne_bytes([simple_key; 4]);
     let toc_len = (le32(data, 0x20)? ^ spread) as usize;
     if toc_len == 0 || toc_len % 8 != 0 || 36 + toc_len > data.len() {
-        return Err(bad(0x20, "8-aligned toc_len within file", &toc_len.to_string()));
+        return Err(bad(
+            0x20,
+            "8-aligned toc_len within file",
+            &toc_len.to_string(),
+        ));
     }
     let mut toc_plain = data[36..36 + toc_len].to_vec();
     mc::xor_simple(&mut toc_plain, simple_key);
@@ -249,7 +256,11 @@ fn entry_raw(
         Blowfish::new(dat_key).ecb(&mut buff, false);
         let crud = crud_for(arc_prefix, &e.name, e.compressed, game);
         if !crud.is_empty() {
-            mc::unobfuscate3(&seed_string(&e.name, e.length, crud), &mut buff, game.version);
+            mc::unobfuscate3(
+                &seed_string(&e.name, e.length, crud),
+                &mut buff,
+                game.version,
+            );
         }
     }
     if e.compressed {
@@ -285,11 +296,12 @@ fn entry_stored(
     // Returns (stored, original_length, length, padded_length).
     let (payload, original_length) = if compressed {
         use std::io::Write;
-        let mut enc =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(raw)
             .map_err(|e| VnforgeError::io("minori zlib", e))?;
-        let z = enc.finish().map_err(|e| VnforgeError::io("minori zlib", e))?;
+        let z = enc
+            .finish()
+            .map_err(|e| VnforgeError::io("minori zlib", e))?;
         (z, raw.len() as u32)
     } else {
         (raw.to_vec(), raw.len() as u32)
@@ -369,8 +381,7 @@ fn apply_script_translations(
                         ),
                     ));
                 }
-                let mut tokens: Vec<String> =
-                    line.split(' ').map(|s| s.to_string()).collect();
+                let mut tokens: Vec<String> = line.split(' ').map(|s| s.to_string()).collect();
                 if tokens.len() >= 2 {
                     let replacement = if had_cr { format!("{t}\r") } else { t.clone() };
                     *tokens.last_mut().unwrap() = replacement;
@@ -398,6 +409,21 @@ pub struct MinoriAdapter;
 impl EngineAdapter for MinoriAdapter {
     fn id(&self) -> EngineId {
         "minori"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Full,
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_MINORI_GAME",
+                description: "game selector (MinoriEngine-Arch index 0..25 or a \
+name fragment, e.g. `1` or `ef - the latter tale`), needed only for \
+encrypted PAZ archives",
+                format: KeyFormat::Text,
+            }],
+        }
     }
 
     fn probe(&self, path: &Path) -> Option<Detection> {
@@ -429,9 +455,14 @@ impl EngineAdapter for MinoriAdapter {
         ))
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let (arc, keys, game, prefix) = open(&data, input)?;
+        let (arc, keys, game, prefix) = open(&data, input, ctx.options.get("VNFORGE_MINORI_GAME"))?;
         let mut files = 0usize;
         let mut total_bytes = 0u64;
         for e in &arc.entries {
@@ -448,9 +479,9 @@ impl EngineAdapter for MinoriAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let (arc, keys, game, prefix) = open(&data, input)?;
+        let (arc, keys, game, prefix) = open(&data, input, ctx.options.get("VNFORGE_MINORI_GAME"))?;
         let mut out = Vec::new();
         for e in &arc.entries {
             if !e.name.ends_with(".sc") {
@@ -462,13 +493,20 @@ impl EngineAdapter for MinoriAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
         }
-        let (mut arc, keys, game, prefix) = open(&data, input)?;
+        let (mut arc, keys, game, prefix) =
+            open(&data, input, ctx.options.get("VNFORGE_MINORI_GAME"))?;
         // Decrypt everything, apply .sc translations, re-encrypt what
         // changed; unmodified blobs stay byte-identical (they are
         // position-independent).
@@ -541,8 +579,12 @@ impl EngineAdapter for MinoriAdapter {
 type Rebuilt = Option<(Vec<u8>, u32, u32, u32)>;
 
 /// Shared open path: env selector + prefix keys + parse.
-fn open(data: &[u8], input: &Path) -> Result<(PazArc, &'static KeyInfo, &'static GameInfo, String)> {
-    let game = game_from_env()?;
+fn open(
+    data: &[u8],
+    input: &Path,
+    game_sel: Option<&str>,
+) -> Result<(PazArc, &'static KeyInfo, &'static GameInfo, String)> {
+    let game = game_from_option(game_sel)?;
     let prefix = input
         .file_stem()
         .and_then(|s| s.to_str())
@@ -643,7 +685,10 @@ mod tests {
         });
         let err = parse_paz(&data, keys, false).unwrap_err();
         assert!(
-            matches!(err, VnforgeError::Parse { .. } | VnforgeError::Engine { .. }),
+            matches!(
+                err,
+                VnforgeError::Parse { .. } | VnforgeError::Engine { .. }
+            ),
             "wrong-key decryption must fail typed, got {err:?}"
         );
     }
@@ -665,10 +710,12 @@ mod tests {
     fn extract_text_finds_dialogue() {
         with_env(|| {
             let entries = MinoriAdapter.extract_text(&fixture("scr.paz")).unwrap();
-            assert!(entries.iter().any(|e| e.id == "001a.sc:3"
-                && e.source == "桜舞う季節に、君と再会した。"));
-            assert!(entries.iter().any(|e| e.id == "001a.sc:5"
-                && e.source == "物語を最初から"));
+            assert!(entries
+                .iter()
+                .any(|e| e.id == "001a.sc:3" && e.source == "桜舞う季節に、君と再会した。"));
+            assert!(entries
+                .iter()
+                .any(|e| e.id == "001a.sc:5" && e.source == "物語を最初から"));
             assert!(entries.iter().any(|e| e.id == "002b.sc:2"));
             assert_eq!(entries.len(), 5);
         })

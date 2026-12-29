@@ -26,6 +26,28 @@ pub enum VnforgeError {
         message: String,
     },
 
+    /// The operation was cancelled through the [`crate::CancelToken`].
+    ///
+    /// Cancellation is **best-effort**: adapters check between entries
+    /// (and before starting), never mid-cipher, so a cancelled unpack or
+    /// repack may leave a *partial* output directory or file behind.
+    /// Callers needing all-or-nothing semantics must clean up on this
+    /// error.
+    #[error("operation cancelled by user")]
+    Cancelled,
+
+    /// A per-game key required by the engine was not provided.
+    ///
+    /// `variable` is the historical `VNFORGE_*` environment variable name
+    /// (which is also the [`crate::EngineOptions`] lookup name); `hint`
+    /// says what the key is and how to obtain it.
+    #[error("engine `{engine}` is missing the key `{variable}`: {hint}")]
+    MissingKey {
+        engine: &'static str,
+        variable: &'static str,
+        hint: String,
+    },
+
     /// The detected engine does not implement the requested operation.
     #[error("engine `{engine}` does not support `{op}` yet")]
     Unsupported {
@@ -83,6 +105,21 @@ impl VnforgeError {
         Self::Io {
             path: path.into(),
             source,
+        }
+    }
+
+    /// Typed "per-game key missing" error. See [`VnforgeError::MissingKey`]:
+    /// `variable` must be the historical `VNFORGE_*` name and the `hint`
+    /// must tell the user what the key is and how to get it.
+    pub fn missing_key(
+        engine: &'static str,
+        variable: &'static str,
+        hint: impl Into<String>,
+    ) -> Self {
+        Self::MissingKey {
+            engine,
+            variable,
+            hint: hint.into(),
         }
     }
 }

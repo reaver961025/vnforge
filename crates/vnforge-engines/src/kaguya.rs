@@ -31,8 +31,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> VnforgeError {
@@ -41,7 +41,6 @@ fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> Vn
 
 const MSG_MAGIC: &[u8; 13] = b"[SCR-MESSAGE]";
 const LINK6_MAGIC: &[u8; 5] = b"LINK6";
-
 
 fn le16(b: &[u8], off: usize) -> Result<u16> {
     let s = b
@@ -113,11 +112,7 @@ fn parse_message_dat(data: &[u8]) -> Result<MessageDat> {
         return Err(bad(0, "[SCR-MESSAGE]", "other bytes"));
     }
     if data[16] != b'4' {
-        return Err(bad(
-            16,
-            "version digit '4'",
-            format!("{:#04x}", data[16]),
-        ));
+        return Err(bad(16, "version digit '4'", format!("{:#04x}", data[16])));
     }
     let encrypted = data[19] != 0;
     let xor_key = data[20];
@@ -141,7 +136,11 @@ fn parse_message_dat(data: &[u8]) -> Result<MessageDat> {
     let msg_count = le32(data, pos)? as usize;
     pos += 4;
     if msg_count > 1_000_000 {
-        return Err(bad(pos as u64 - 4, "sane message count", msg_count.to_string()));
+        return Err(bad(
+            pos as u64 - 4,
+            "sane message count",
+            msg_count.to_string(),
+        ));
     }
     let mut messages = Vec::with_capacity(msg_count);
     for _ in 0..msg_count {
@@ -166,17 +165,11 @@ fn parse_message_dat(data: &[u8]) -> Result<MessageDat> {
                 .unwrap(),
         ) as usize;
         if 4 + text_len + 1 > blob.len() {
-            return Err(bad(
-                0,
-                "text within the message blob",
-                text_len.to_string(),
-            ));
+            return Err(bad(0, "text within the message blob", text_len.to_string()));
         }
         let text = TextEncoding::ShiftJis.decode(&blob[4..4 + text_len]);
         let mut vpos = 4 + text_len;
-        let voice_count = *blob
-            .get(vpos)
-            .ok_or_else(|| bad(0, "voice count", "EOF"))? as usize;
+        let voice_count = *blob.get(vpos).ok_or_else(|| bad(0, "voice count", "EOF"))? as usize;
         vpos += 1;
         let mut voices = Vec::with_capacity(voice_count);
         for _ in 0..voice_count {
@@ -314,7 +307,6 @@ fn sniff(data: &[u8]) -> Option<Kind> {
     None
 }
 
-
 /// Rebuild a message.dat applying translations; the command-list tail of
 /// the original is re-located and kept verbatim.
 fn rebuild_message_dat(
@@ -372,6 +364,10 @@ impl EngineAdapter for KaguyaAdapter {
         "kaguya"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 21);
         if head.len() >= 13 && &head[..13] == MSG_MAGIC {
@@ -403,7 +399,12 @@ impl EngineAdapter for KaguyaAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         match sniff(&data) {
             Some(Kind::Link6) => {
@@ -447,7 +448,7 @@ impl EngineAdapter for KaguyaAdapter {
         }
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let dat = parse_message_dat(&data)?;
         let mut out = Vec::new();
@@ -476,11 +477,7 @@ impl EngineAdapter for KaguyaAdapter {
                 out.push(TextEntry {
                     id: format!("msg:{i}"),
                     source: m.text.clone(),
-                    context: Some(format!(
-                        "message {} ({} voice ref)",
-                        i,
-                        m.voices.len()
-                    )),
+                    context: Some(format!("message {} ({} voice ref)", i, m.voices.len())),
                     encoding: TextEncoding::ShiftJis,
                 });
             }
@@ -488,7 +485,13 @@ impl EngineAdapter for KaguyaAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -544,7 +547,6 @@ impl EngineAdapter for KaguyaAdapter {
 mod tests {
     use super::*;
 
-                
     fn fixture(name: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")
@@ -599,10 +601,18 @@ mod tests {
         let entries = KaguyaAdapter
             .extract_text(&fixture("kaguya_message.dat"))
             .unwrap();
-        assert!(entries.iter().any(|e| e.id == "name:1" && e.source.contains("三日月")));
-        assert!(entries.iter().any(|e| e.id == "choice:0" && e.source.contains("進む")));
-        assert!(entries.iter().any(|e| e.id == "msg:0" && e.source.contains("夜明け")));
-        assert!(entries.iter().any(|e| e.id == "msg:1" && e.source.contains("封印")));
+        assert!(entries
+            .iter()
+            .any(|e| e.id == "name:1" && e.source.contains("三日月")));
+        assert!(entries
+            .iter()
+            .any(|e| e.id == "choice:0" && e.source.contains("進む")));
+        assert!(entries
+            .iter()
+            .any(|e| e.id == "msg:0" && e.source.contains("夜明け")));
+        assert!(entries
+            .iter()
+            .any(|e| e.id == "msg:1" && e.source.contains("封印")));
     }
 
     #[test]
@@ -639,7 +649,10 @@ mod tests {
             .unwrap();
         let rebuilt = parse_message_dat(&std::fs::read(&out).unwrap()).unwrap();
         assert!(rebuilt.messages.iter().all(|m| m.text.starts_with("〔")));
-        assert_eq!(rebuilt.messages.len(), dat_len(fixture("kaguya_message.dat")));
+        assert_eq!(
+            rebuilt.messages.len(),
+            dat_len(fixture("kaguya_message.dat"))
+        );
         // names/choices untouched
         assert!(rebuilt.names.iter().any(|n| n.contains("三日月")));
         assert!(rebuilt.choices.iter().any(|c| c.contains("進む")));

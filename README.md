@@ -55,6 +55,11 @@ This project stands on the shoulders of these references (also cited inline in t
 | LiveMaker | `.dat` (vff) | ✅ (zlib flag 0; flag 2/3 chunk-shuffle via the `TpScramble` port) | ✅ (names/offsets re-encrypted; unmodified blobs verbatim, translated `.txt` re-stored raw) | ⚠️ plain `.txt` only | `vff` header; TpRandom keystream on names + offsets (seed 0x75D6EE39, reset between phases); flag 2/3 payloads decode through the pylivemaker-verified `LMScramble` port (`livemaker_scramble`) |
 | RealLive | `SEEN.TXT` + loose `SEEN*.TXT` | ✅ (blocks re-emitted as plain KPRL; LZ77+mask decoded; xor2 keys embedded/statistically derived) | ✅ (byte-identical empty; same-size textout edits — jump targets are absolute) | ✅ textouts (cp932/GBK/…; RLdev metadata encoding honored) | rldev `bytecode.ml`+`archiver.ml` ≡ siglus_rs `reallive` ≡ RLVM, all little-endian; 10 000-entry TOC; AVG2000 (KP2K/0x1cc) headers parsed; `.pdt`/`.pdt11` → PNG; **`.gdb` = documented decision** (zero references, see roadmap) |
 | Siglus (ss-era) | `Scene.pck` (`pack_scn`) + `.ss` | ✅ (easy-link + compressed: easy/exe angou XOR + Siglus LZSS) | ✅ (byte-identical empty; translated = string-pool rebuild + re-chunk) | ✅ `CD_TEXT`/`CD_NAME` (UTF-16LE, XOR `28807*id`) | siglus_rs `scene_pck`/`scene_stream` ≡ FuckGalEngine `SceUnPacker`; 132-byte `S_tnm_scn_header`, 23×i32 pack header, opcode scan operand-exact |
+| Cyberworks C,system | `Arc00`–`Arc09.dat` | ✅ (BCD(8) header + LZSS-compressed index records; content in the sibling `Arc{NN+3}[a-z]?.dat`, Okumura LZSS for types b/c/e/n/o/p) | ⚠️ same-size text splices only (`.a0` scripts re-compiled + re-compressed, index BCD-re-packed, every other entry verbatim) | ✅ ShSystem `.a0` scripts (SJIS string literals, 5th argument of script-call 0x33, `name\r\n` speaker prefix) | Port of arcusmaximus/CSystemTools (MIT): `ArchiveReader/Writer.cs`, `Bcd.cs`, `LzssStream.cs` + VNTranslationTools `ShSystemDisassembler.cs`; Arc01→Arc04 scenario pairing, missing content files error typed |
+| EAGLS | `.idx` + same-stem `.pak` (DAT scripts inside) | ✅ (slot table XORed with an MSVC `rand()` LCG keystream — seed in the IDX tail; two exact-size layouts, 28- and 40-byte records, slot offsets carry base 5963) | ⚠️ same-size DAT text splices only (patched DAT re-encrypts with its own seed; the table re-encrypts with the ORIGINAL seed) | ✅ DAT `\"…\"` literals ≥ 0x80 with `&id` prefixes and `#name` speaker markers (cp932) | Port of vagmr/Eagls_engine_tool (MIT, C++17): `1qaz2wsx…` index cipher, `EAGLS_SYSTEM` body cipher (every other byte from 3600) |
+| AILSystem | `.DAT` / `.SNL` | ✅ (count + length table + per-entry `flags u16 / orig-len u32`; LZSS = canonical Okumura variant, ring filled with 0x20) | ✅ (length table rebuilt, stored payloads verbatim) | ❌ not ported — ScriptTool's 5 700-line disassembler grammar is future work (documented gap, same policy as the YU-RIS `.ybn` pool) | Port of crskycode/AIL_Tools (MIT) `ArcTool/Arc.cs` + `Lzss.cs`; entries numbered `{index:05}` |
+| WildBug | `.wbp` (`ARCFORM4`) | ✅ (dirPos/entryPos hash tables, z-string paths, 4-aligned payloads) | ⚠️ same-size splices into the constant-string region (typed error for longer translations) | ✅ WBUG_SCN v2.0 constant strings (36-byte commands, LSB-first packed args, `0x20`-nibble string refs) | Port of crskycode/WildBugTools (MIT): `ArcTool/Arc.cs` writer discipline (hash-ordered entries) + `ScriptTool/Script.cs`; text ids `(command << 8) \| arg index` |
+| Edoire | `.arc` (`@ARCH000`) | ✅ (index at the tail; short-string names/paths) | ✅ (header preserved verbatim, positions recomputed, index re-emitted) | ❌ payloads are UnityFS asset bundles — the Unity layer is out of scope (documented gap) | Port of crskycode/EdoireTools (MIT) `ArchiveTool/ArchiveFile.cs` |
 | AliceSoft .ain | `.ain` | ✅ (section dump: info/code/strings/messages/functions) | ✅ (byte-identical empty; STR0/MSG0/MSG1 splice, framing preserved) | ✅ STR0 + MSG0/MSG1 (CP932) | libsys4 `ain.c` section stream + version gates (v1–14.1), MSG1 de-obfuscation `-i-0x60`, MT19937(0x5D3E3) framing, AI2-zlib |
 | LiveMaker exe/LSB | `game.exe` (+`lv` trailer), `.lsb` | ✅ (VF directory entries + LNS side-cars; LM-Pro types 2/3 decode) | ✅ (byte-identical empty; TextIns TpWord splice, patched `.lsb` re-stored raw, other stored blobs verbatim) | ✅ TpWord text blocks (swapped-CP932 chars) | pylivemaker `archive.py`/`lmscript.py`/`command.py`/`novel.py` + `scramble.py` (LM-Pro chunk shuffle, differentially verified); TpRandom keystreams, CRC-32 checksums, LSB v103–117 command table |
 | NekoGameSDK (Neko Works) | `.pak` (`NEKOPACK4A`) | ✅ (zlib- and raw-deflate generations both read; u32 trailer verified) | ✅ (byte-identical empty; rebuild keeps stored blobs verbatim, PackTool writer layout) | ⚠️ documented limitation | crskycode/NekoGameSDK_PackTool `NekoPack4A.cs`+`ZipLib.cs` (writer) vs GARbro `ArcFormats/NekoSDK/ArcPAK.cs` (reader) — the two disagree on the deflate framing, both honored; `NEKOSDK_ADVSCRIPT2` string-slot semantics undocumented (engine_nekosdk kaitai spec only) so no text layer, not guessed |
@@ -96,6 +101,23 @@ algorithm is fully documented in public reference implementations
 in the file, so it comes from environment variables. A missing or wrong
 key produces a typed engine error naming the variable — never a silent
 wrong decode.
+
+Environment variables are just one transport: keys can equally be passed
+programmatically through the API — build `vnforge_core::EngineOptions`
+(the option names are the same `VNFORGE_*` names) and hand it to the
+`*_with` trait methods via `OpContext`. Adapters read key material from
+`OpContext` only; the environment route works because the CLI assembles
+its context with `OpContext::ambient()`, which snapshots every
+`VNFORGE_*` variable once per operation. A missing key surfaces as the
+typed `VnforgeError::MissingKey` (engine + variable + hint). On the CLI,
+`--key NAME=VALUE` (repeatable) overrides/adds to the environment.
+
+For embedded UIs, `EngineAdapter::open()` returns an `OpenArchive`
+handle: the index is parsed once and per-entry reads cost O(entry)
+instead of O(archive) — on a 300 MiB / 50-entry XP3, entry previews drop
+from ~62 ms to ~0.5 ms each (see `vnforge-engines/tests/perf_probe.rs`).
+Decoders are lazy, so protected archives can be *listed* without a key;
+reading a protected entry is what prompts for it.
 
 | Variable | Engine | What it unlocks |
 | --- | --- | --- |
@@ -141,11 +163,18 @@ archive entries (compress types 2/3).
 
 ```
 crates/
-  vnforge-core/     # traits (EngineAdapter), Detection, Registry, TextEntry JSON
+  vnforge-core/     # traits (EngineAdapter + OpContext: keys/progress/cancel),
+                    # Capabilities, Detection, Registry, TextEntry JSON
                     # model, offset-typed errors, path-traversal guards
   vnforge-engines/  # one module per engine, feature-gated
     src/kirikiri.rs src/renpy.rs src/yuris.rs
   vnforge-cli/      # `vnforge` binary (clap derive)
+  vnforge-gui/      # `vnforge-gui` binary (eframe/egui + modern-egui):
+                    # drag&drop detect → OpenArchive browsing, per-entry
+                    # preview (UTF-8/UTF-16/Shift-JIS/hex), unpack /
+                    # extract-text / repack with progress + cancel,
+                    # MissingKey-driven key dialog. Rust 1.95 MSRV
+                    # (eframe 0.38); the rest of the workspace keeps 1.75.
 tests/fixtures/     # free-license fixtures + gen_fixtures.py generator
 ```
 
@@ -157,7 +186,7 @@ tests/fixtures/     # free-license fixtures + gen_fixtures.py generator
 | `encoding_rs` | WHATWG-encoding Shift-JIS/EUC-JP/UTF-16 decode+encode — non-negotiable for Japanese scripts (the spec's "Shift-JIS is a trap"). |
 | `flate2` | zlib streams in all three MVP formats. |
 | `rayon` | Parallel extraction per entry (akaibu's approach). |
-| `clap` (derive) | Subcommands `detect/unpack/extract-text/repack/list` + global `--engine`. |
+| `clap` (derive) | Subcommands `detect/unpack/extract-text/repack/list` + global `--engine` and repeatable `--key NAME=VALUE`. |
 | `serde`/`serde_json` | The normalized text JSON (`id`/`source`/`context`/`encoding`). |
 | `thiserror` | `VnforgeError::Parse { expected, found, offset }` — every parse failure names the byte offset, field and value; no panics on corrupt data. |
 | `tracing` | Structured warnings (checksum mismatches, unimplemented ops). |
@@ -173,13 +202,15 @@ Plugins: static compilation with feature flags (`--features kirikiri,renpy`) for
 - **Path traversal**: `safe_entry_path` rejects `..`, absolute paths, Windows drive prefixes (`C:/…`) and control characters before any filesystem write (tested).
 - **Memory**: whole-file `Vec<u8>` for the MVP — documented trade-off; mmap/streaming is future work. The 200 MB/3 s performance target is untested (no such fixture ships here); rayon is in place where parallelizable.
 - **Errors**: every parse failure carries `{expected, found, offset}`; corrupt inputs produce typed errors, never panics (tested `corrupt_magic_errors_with_offset`).
+- **Embedded-API readiness** (the upcoming GUI consumes exactly this): `OpContext` (keys/progress/cancellation, `Send + Sync`), `capabilities()` introspection without a file, `OpenArchive` handles for O(entry) browsing, and a GUI end-to-end contract test (`vnforge-engines/tests/gui_workflow.rs`)
 
 ## Build & test
 
 ```bash
 cargo build --release
-cargo test          # 73 tests across core/engines/cli
+cargo test          # 427 tests across core/engines/cli/gui
 ./target/release/vnforge --help
+cargo run -p vnforge-gui --release   # the GUI (needs a desktop; Rust >= 1.95)
 ```
 
 Regenerate the fixtures (free content, Python):
@@ -190,4 +221,4 @@ python3 tests/fixtures/gen_fixtures.py
 
 ## Status
 
-MVP complete per the roadmap: core + detection, three engines (Kirikiri full round-trip, Ren'Py full round-trip, YU-RIS unpack), CLI, tests. Not in the MVP (per plan): GUI (iced), resource conversion (TLG/G00 → PNG), more engines (NScripter, AdvHD, Artemis…) — the extension point is one trait + one registry line.
+MVP complete per the roadmap: core + detection, three engines (Kirikiri full round-trip, Ren'Py full round-trip, YU-RIS unpack), CLI, tests. The embedded API is GUI-ready (OpContext, OpenArchive handles, capabilities, MissingKey) and the first GUI milestone ships as `vnforge-gui` (eframe/egui with the modern-egui theme — see "Workspace layout"): archive explorer + file flow. Still future work: the translation-editor GUI milestone, resource conversion (TLG/G00 → PNG), dynamic plugins (`abi_stable`).

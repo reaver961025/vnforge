@@ -32,8 +32,8 @@
 use std::path::{Path, PathBuf};
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -223,11 +223,7 @@ fn text_slots(op: u32) -> &'static [(usize, &'static str)] {
     }
 }
 
-fn scenario_texts(
-    scenario: &[u8],
-    textdata: &[u8],
-    prefix: &str,
-) -> Result<Vec<TextEntry>> {
+fn scenario_texts(scenario: &[u8], textdata: &[u8], prefix: &str) -> Result<Vec<TextEntry>> {
     let table = parse_textdata(textdata)?;
     let lookup = |off: u32| -> Option<String> {
         if off == 0 {
@@ -288,10 +284,11 @@ fn rebuild_textdata(data: &[u8], appends: &[String]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Resolve the companion textdata.bin for a loose scenario.dat
-/// (VNFORGE_PJADV_TEXTDATA overrides the same-dir sibling, eushully-style).
-fn resolve_textdata(scenario: &Path) -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("VNFORGE_PJADV_TEXTDATA") {
+/// Resolve the companion textdata.bin for a loose scenario.dat (the
+/// `VNFORGE_PJADV_TEXTDATA` option overrides the same-dir sibling,
+/// eushully-style; already resolved from the OpContext).
+fn resolve_textdata(scenario: &Path, override_path: Option<&str>) -> Result<PathBuf> {
+    if let Some(p) = override_path {
         let path = PathBuf::from(p);
         if path.is_file() {
             return Ok(path);
@@ -367,6 +364,20 @@ impl EngineAdapter for PjadvAdapter {
         "pjadv"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Full,
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_PJADV_TEXTDATA",
+                description: "path to the companion textdata.bin, needed only for \
+a loose scenario.dat without a same-dir sibling",
+                format: KeyFormat::FilePath,
+            }],
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 12);
         if head.as_slice() == b"GAMEDAT PAC2" {
@@ -388,7 +399,12 @@ impl EngineAdapter for PjadvAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let head = &data[..data.len().min(12)];
         if head == b"GAMEDAT PAC2" {
@@ -437,11 +453,15 @@ impl EngineAdapter for PjadvAdapter {
                 entry_names: vec!["scenario.dat".into()],
             })
         } else {
-            Err(bad(0, "GAMEDAT PAC2 / PJADV_TF0001 / PJADV_SF0001", "other bytes"))
+            Err(bad(
+                0,
+                "GAMEDAT PAC2 / PJADV_TF0001 / PJADV_SF0001",
+                "other bytes",
+            ))
         }
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let head = &data[..data.len().min(12)];
         if head == b"GAMEDAT PAC2" {
@@ -481,14 +501,21 @@ impl EngineAdapter for PjadvAdapter {
             return textdata_texts(&data, "textdata.bin");
         }
         if head == b"PJADV_SF0001" {
-            let textdata_path = resolve_textdata(input)?;
-            let tdata = std::fs::read(&textdata_path).map_err(|e| VnforgeError::io(&textdata_path, e))?;
+            let textdata_path = resolve_textdata(input, ctx.options.get("VNFORGE_PJADV_TEXTDATA"))?;
+            let tdata =
+                std::fs::read(&textdata_path).map_err(|e| VnforgeError::io(&textdata_path, e))?;
             return scenario_texts(&data, &tdata, "scenario.dat");
         }
         Err(bad(0, "PJADV magic", "other bytes"))
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -516,7 +543,10 @@ impl EngineAdapter for PjadvAdapter {
             }
             let finish = |mut rebuilt: Vec<(String, Vec<u8>)>| -> Result<()> {
                 rebuilt.sort_by_key(|(n, _)| {
-                    entries.iter().position(|e| e.name == *n).unwrap_or(usize::MAX)
+                    entries
+                        .iter()
+                        .position(|e| e.name == *n)
+                        .unwrap_or(usize::MAX)
                 });
                 let out = build_pac2(&rebuilt);
                 std::fs::write(output, out).map_err(|e| VnforgeError::io(output, e))
@@ -562,9 +592,11 @@ impl EngineAdapter for PjadvAdapter {
             std::fs::write(output, out).map_err(|e| VnforgeError::io(output, e))?;
             Ok(())
         } else if head == b"PJADV_SF0001" {
-            let textdata_path = resolve_textdata(input)?;
-            let tdata = std::fs::read(&textdata_path).map_err(|e| VnforgeError::io(&textdata_path, e))?;
-            let (new_scen, new_texts) = translate_pair(&data, &tdata, "scenario.dat", translations)?;
+            let textdata_path = resolve_textdata(input, ctx.options.get("VNFORGE_PJADV_TEXTDATA"))?;
+            let tdata =
+                std::fs::read(&textdata_path).map_err(|e| VnforgeError::io(&textdata_path, e))?;
+            let (new_scen, new_texts) =
+                translate_pair(&data, &tdata, "scenario.dat", translations)?;
             std::fs::write(output, &new_scen).map_err(|e| VnforgeError::io(output, e))?;
             // The companion textdata is rebuilt next to the output (the
             // reference writes both scenario.dat.new and textdata.bin.new).
@@ -574,7 +606,10 @@ impl EngineAdapter for PjadvAdapter {
                     .map(|n| n.to_os_string())
                     .unwrap_or_else(|| "textdata.bin".into()),
             );
-            tracing::info!("pjadv: rebuilt companion textdata written to {}", companion.display());
+            tracing::info!(
+                "pjadv: rebuilt companion textdata written to {}",
+                companion.display()
+            );
             std::fs::write(&companion, &new_texts).map_err(|e| VnforgeError::io(&companion, e))?;
             Ok(())
         } else {
@@ -600,7 +635,10 @@ mod tests {
             .unpack(&fixture("pjadv.pak"), dir.path())
             .unwrap();
         assert_eq!(rep.files, 3);
-        assert_eq!(rep.entry_names, vec!["scenario.dat", "textdata.bin", "readme.txt"]);
+        assert_eq!(
+            rep.entry_names,
+            vec!["scenario.dat", "textdata.bin", "readme.txt"]
+        );
         let scen = std::fs::read(dir.path().join("scenario.dat")).unwrap();
         assert_eq!(scen, std::fs::read(fixture("scenario.dat")).unwrap());
         assert_eq!(
@@ -609,7 +647,9 @@ mod tests {
         );
         // The loose textdata.bin unpack is the text dump.
         let dir2 = tempfile::tempdir().unwrap();
-        PjadvAdapter.unpack(&fixture("textdata.bin"), dir2.path()).unwrap();
+        PjadvAdapter
+            .unpack(&fixture("textdata.bin"), dir2.path())
+            .unwrap();
         let dump = std::fs::read_to_string(dir2.path().join("textdata.txt")).unwrap();
         assert!(dump.contains("こんにちは、世界。"));
         assert!(dump.starts_with("0x10\t"));
@@ -658,7 +698,10 @@ mod tests {
         assert!(ids.contains(&"scenario.dat:4:sel"));
         assert!(ids.contains(&"scenario.dat:5:chp"));
         assert!(ids.contains(&"scenario.dat:6:com"));
-        let msg = entries.iter().find(|e| e.id == "scenario.dat:0:msg").unwrap();
+        let msg = entries
+            .iter()
+            .find(|e| e.id == "scenario.dat:0:msg")
+            .unwrap();
         assert_eq!(msg.source, "こんにちは、世界。");
         assert_eq!(msg.encoding, TextEncoding::ShiftJis);
 
@@ -695,25 +738,36 @@ mod tests {
         map.insert("scenario.dat:3:sel".into(), "Opcion A".into());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.pak");
-        PjadvAdapter.repack(&fixture("pjadv.pak"), &map, &out).unwrap();
+        PjadvAdapter
+            .repack(&fixture("pjadv.pak"), &map, &out)
+            .unwrap();
         // Reload through the adapter: translated strings are found.
         let entries = PjadvAdapter.extract_text(&out).unwrap();
-        let msg = entries.iter().find(|e| e.id == "scenario.dat:0:msg").unwrap();
+        let msg = entries
+            .iter()
+            .find(|e| e.id == "scenario.dat:0:msg")
+            .unwrap();
         assert_eq!(msg.source, "Hola a todos!");
-        let name = entries.iter().find(|e| e.id == "scenario.dat:0:name").unwrap();
+        let name = entries
+            .iter()
+            .find(|e| e.id == "scenario.dat:0:name")
+            .unwrap();
         assert_eq!(name.source, "Kasuga");
-        let sel = entries.iter().find(|e| e.id == "scenario.dat:3:sel").unwrap();
+        let sel = entries
+            .iter()
+            .find(|e| e.id == "scenario.dat:3:sel")
+            .unwrap();
         assert_eq!(sel.source, "Opcion A");
         // Untouched dialogue survives verbatim.
-        let other = entries.iter().find(|e| e.id == "scenario.dat:1:msg").unwrap();
+        let other = entries
+            .iter()
+            .find(|e| e.id == "scenario.dat:1:msg")
+            .unwrap();
         assert_eq!(other.source, "これはPJADVテスト用のセリフです。");
         // Originals are still present in the rebuilt table (appended model).
         let blob = std::fs::read(&out).unwrap();
         let inner = parse_pac2(&blob).unwrap();
-        let td = inner
-            .iter()
-            .find(|e| is_textdata_name(&e.name))
-            .unwrap();
+        let td = inner.iter().find(|e| is_textdata_name(&e.name)).unwrap();
         let td_blob = &blob[td.offset as usize..(td.offset + td.size) as usize];
         let table = parse_textdata(td_blob).unwrap();
         assert_eq!(table.len(), 8 + 3);
@@ -723,10 +777,15 @@ mod tests {
     fn translated_loose_scenario_writes_pair() {
         std::env::set_var("VNFORGE_PJADV_TEXTDATA", fixture("textdata.bin"));
         let mut map = TranslationMap::new();
-        map.insert("scenario.dat:1:msg".into(), "Segunda linea traducida (二行目).".into());
+        map.insert(
+            "scenario.dat:1:msg".into(),
+            "Segunda linea traducida (二行目).".into(),
+        );
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("new_scenario.dat");
-        PjadvAdapter.repack(&fixture("scenario.dat"), &map, &out).unwrap();
+        PjadvAdapter
+            .repack(&fixture("scenario.dat"), &map, &out)
+            .unwrap();
         assert!(out.is_file());
         let companion = dir.path().join("textdata.bin");
         assert!(companion.is_file(), "companion textdata must be written");
@@ -734,7 +793,10 @@ mod tests {
         std::env::set_var("VNFORGE_PJADV_TEXTDATA", &companion);
         let entries = PjadvAdapter.extract_text(&out).unwrap();
         std::env::remove_var("VNFORGE_PJADV_TEXTDATA");
-        let msg = entries.iter().find(|e| e.id == "scenario.dat:1:msg").unwrap();
+        let msg = entries
+            .iter()
+            .find(|e| e.id == "scenario.dat:1:msg")
+            .unwrap();
         assert_eq!(msg.source, "Segunda linea traducida (二行目).");
     }
 
@@ -750,7 +812,10 @@ mod tests {
         let blob = std::fs::read(&out).unwrap();
         let table = parse_textdata(&blob).unwrap();
         assert_eq!(table.len(), 9); // 8 original + 1 appended
-        assert_eq!(table[8].1, TextEncoding::ShiftJis.encode("nombre traducido"));
+        assert_eq!(
+            table[8].1,
+            TextEncoding::ShiftJis.encode("nombre traducido")
+        );
         // original region preserved byte-for-byte
         let orig = std::fs::read(fixture("textdata.bin")).unwrap();
         assert_eq!(&blob[16..16 + (orig.len() - 16)], &orig[16..]);

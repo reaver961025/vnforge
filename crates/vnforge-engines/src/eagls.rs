@@ -43,8 +43,8 @@
 use std::path::{Path, PathBuf};
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -455,6 +455,15 @@ impl EngineAdapter for EaglsAdapter {
         "eagls"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Partial("same-size DAT text splices only"),
+            extract_text: Support::Full,
+            required_keys: Vec::new(),
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         // The IDX is layout-detected by exact size; the extension is the
         // only cheap heuristic (the reference CLI takes both files
@@ -469,7 +478,12 @@ impl EngineAdapter for EaglsAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let (idx, pak) = self.open_pair(input)?;
         let arc = parse_idx(&idx, pak.len() as u64)?;
         let mut files = 0usize;
@@ -494,7 +508,7 @@ impl EngineAdapter for EaglsAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let (idx, pak) = self.open_pair(input)?;
         let arc = parse_idx(&idx, pak.len() as u64)?;
         let mut out = Vec::new();
@@ -514,7 +528,13 @@ impl EngineAdapter for EaglsAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let (idx, pak) = self.open_pair(input)?;
         if translations.is_empty() {
             std::fs::write(output, &idx).map_err(|e| VnforgeError::io(output, e))?;

@@ -27,8 +27,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, TextEncoding,
+    TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: impl Into<String>, found: impl Into<String>) -> VnforgeError {
@@ -102,12 +102,14 @@ fn parse_pac(data: &[u8]) -> Result<TmrPac> {
         return Err(bad(2, "name length 1..=0x40", name_len.to_string()));
     }
     // Unpacker.GetVersion: the raw offset is derived from the index size.
-    let v1_end = HEADER_LEN + count.checked_mul(name_len + 8).ok_or_else(|| {
-        VnforgeError::engine("tmrhiro", "index size overflow")
-    })?;
-    let v2_end = HEADER_LEN + count.checked_mul(name_len + 12).ok_or_else(|| {
-        VnforgeError::engine("tmrhiro", "index size overflow")
-    })?;
+    let v1_end = HEADER_LEN
+        + count
+            .checked_mul(name_len + 8)
+            .ok_or_else(|| VnforgeError::engine("tmrhiro", "index size overflow"))?;
+    let v2_end = HEADER_LEN
+        + count
+            .checked_mul(name_len + 12)
+            .ok_or_else(|| VnforgeError::engine("tmrhiro", "index size overflow"))?;
     let version = if raw_data_offset == v1_end && raw_data_offset <= data.len() {
         Version::V1
     } else if raw_data_offset == v2_end && raw_data_offset <= data.len() {
@@ -131,8 +133,7 @@ fn parse_pac(data: &[u8]) -> Result<TmrPac> {
         let name_field = rec[..name_len].to_vec();
         // The reference does `.Trim().Replace("\0", "")`: drop NULs, then
         // leading/trailing whitespace.
-        let mut name_trim: Vec<u8> =
-            name_field.iter().copied().filter(|&b| b != 0).collect();
+        let mut name_trim: Vec<u8> = name_field.iter().copied().filter(|&b| b != 0).collect();
         while matches!(name_trim.last(), Some(b' ') | Some(b'\t')) {
             name_trim.pop();
         }
@@ -230,7 +231,11 @@ fn guess_extension(blob: &[u8]) -> &'static str {
     }
     // twav: 0x44 first byte, size check (PCM stereo 44.1kHz 16-bit)
     if n >= 9 && blob.first() == Some(&0x44) {
-        if let Some(sz) = blob.get(5..9).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes) {
+        if let Some(sz) = blob
+            .get(5..9)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_le_bytes)
+        {
             if n as u64 == sz as u64 + 9 {
                 return "twav";
             }
@@ -301,7 +306,6 @@ fn push_srp_entries(out: &mut Vec<TextEntry>, file: &str, blob: &[u8]) -> Result
     Ok(())
 }
 
-
 const SRP_MSG_OPCODE: u32 = 0x0015_0050;
 const SRP_SELECT_OPCODE: u32 = 0x0014_0010;
 
@@ -368,11 +372,7 @@ fn parse_srp(data: &[u8]) -> Result<Vec<SrpInstruction>> {
                 len.to_string(),
             ));
         }
-        instrs.push(SrpInstruction {
-            off: at,
-            len,
-            kind,
-        });
+        instrs.push(SrpInstruction { off: at, len, kind });
         pos += len;
         let _ = i;
     }
@@ -470,7 +470,11 @@ fn rebuild_srp(
         }
         let (text_start, text_end) = srp_text_range(ins);
         if text_start > text_end || text_end > data.len() {
-            return Err(bad(text_start as u64, "instruction text within file", "overrun"));
+            return Err(bad(
+                text_start as u64,
+                "instruction text within file",
+                "overrun",
+            ));
         }
         let orig = vnforge_core::TextEncoding::ShiftJis.decode(&data[text_start..text_end]);
         let new_text = match ins.kind {
@@ -480,8 +484,14 @@ fn rebuild_srp(
                 let msg_t = lookup(&format!("{id_prefix}:{idx}:tx"));
                 match orig.split_once(',') {
                     Some((name, msg)) if !msg.is_empty() => {
-                        let n = name_t.as_deref().map(|t| t.replace(',', "，")).unwrap_or_else(|| name.to_string());
-                        let m = msg_t.as_deref().map(|t| t.replace(',', "，")).unwrap_or_else(|| msg.to_string());
+                        let n = name_t
+                            .as_deref()
+                            .map(|t| t.replace(',', "，"))
+                            .unwrap_or_else(|| name.to_string());
+                        let m = msg_t
+                            .as_deref()
+                            .map(|t| t.replace(',', "，"))
+                            .unwrap_or_else(|| msg.to_string());
                         format!("{n},{m}")
                     }
                     _ => msg_t
@@ -524,6 +534,10 @@ impl EngineAdapter for TmrHiroAdapter {
         "tmrhiro"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::full()
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         // No magic: the arithmetic version check IS the signature.
         if let Ok(data) = std::fs::read(path) {
@@ -531,9 +545,7 @@ impl EngineAdapter for TmrHiroAdapter {
                 return Some(Detection::heuristic(
                     "tmrhiro",
                     0.45,
-                    vec![
-                        "7-byte header, index arithmetic matches PAC v1/v2 layout".into(),
-                    ],
+                    vec!["7-byte header, index arithmetic matches PAC v1/v2 layout".into()],
                 ));
             }
         }
@@ -547,7 +559,12 @@ impl EngineAdapter for TmrHiroAdapter {
         }
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let pac = parse_pac(&data)?;
         let mut files = 0usize;
@@ -569,7 +586,7 @@ impl EngineAdapter for TmrHiroAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let mut out = Vec::new();
         if let Ok(pac) = parse_pac(&data) {
@@ -590,7 +607,13 @@ impl EngineAdapter for TmrHiroAdapter {
         Ok(out)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -605,8 +628,12 @@ impl EngineAdapter for TmrHiroAdapter {
             if guess_extension(blob) == "srp" {
                 let instrs = parse_srp(blob)?;
                 let id_prefix = format!("{}.srp", e.name);
-                let rebuilt =
-                    rebuild_srp(blob, &instrs, &|id| translations.get(id).cloned(), &id_prefix)?;
+                let rebuilt = rebuild_srp(
+                    blob,
+                    &instrs,
+                    &|id| translations.get(id).cloned(),
+                    &id_prefix,
+                )?;
                 payloads.push(rebuilt);
             } else {
                 payloads.push(blob.to_vec());
@@ -644,7 +671,6 @@ impl EngineAdapter for TmrHiroAdapter {
 mod tests {
     use super::*;
 
-    
     fn fixture(name: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures")
@@ -689,7 +715,6 @@ mod tests {
         assert!(det.confidence > 0.4);
     }
 
-
     #[test]
     fn extract_text_finds_srp_dialogue() {
         let entries = TmrHiroAdapter
@@ -720,7 +745,10 @@ mod tests {
         let mut map = TranslationMap::new();
         for e in &entries {
             if e.source.contains("静かな昼下がり") {
-                map.insert(e.id.clone(), "The quiet afternoon,\nsitting by the window.".into());
+                map.insert(
+                    e.id.clone(),
+                    "The quiet afternoon,\nsitting by the window.".into(),
+                );
             }
             if e.source == "日向へ行く" {
                 map.insert(e.id.clone(), "Go to the sunny spot".into());

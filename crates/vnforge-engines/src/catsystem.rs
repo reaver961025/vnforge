@@ -27,11 +27,11 @@ use std::path::Path;
 
 #[path = "catsystem_crypto.rs"]
 mod catsystem_crypto;
-use catsystem_crypto::{decipher_name, main_key_from_env, Blowfish, MersenneTwister};
+use catsystem_crypto::{decipher_name, main_key_from_option, Blowfish, MersenneTwister};
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEncoding, TextEntry, TranslationMap,
-    UnpackReport, VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, KeyFormat, KeySpec, OpContext, Result,
+    Support, TextEncoding, TextEntry, TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -68,7 +68,7 @@ struct IntArchive {
     blowfish: Option<Blowfish>,
 }
 
-fn parse_int(data: &[u8]) -> Result<IntArchive> {
+fn parse_int(data: &[u8], main_key: Option<&str>) -> Result<IntArchive> {
     if data.len() < 8 {
         return Err(bad(0, "INT header (8 bytes)", "short file"));
     }
@@ -81,12 +81,12 @@ fn parse_int(data: &[u8]) -> Result<IntArchive> {
     }
     // Encrypted Frontwing archives: first record is __key__.dat; its size
     // field (first record +0x44) carries the Blowfish-key seed. The
-    // per-game main key (for names) comes from the environment.
+    // per-game main key (for names) comes from the OpContext option.
     if data
         .get(8..8 + KEY_ENTRY.len())
         .is_some_and(|s| s.starts_with(KEY_ENTRY))
     {
-        return parse_int_encrypted(data, count);
+        return parse_int_encrypted(data, count, main_key);
     }
     // Try v2 (0x40 names) then legacy v1 (0x20 names) — GarEx probe order.
     for (name_size, record_size) in [(NAME_SIZE, RECORD_SIZE), (NAME_SIZE_V1, RECORD_SIZE_V1)] {
@@ -130,7 +130,7 @@ fn parse_int(data: &[u8]) -> Result<IntArchive> {
 /// record +0x44 → MT(seed).rand() → Blowfish key; entries 1..count-1 with
 /// names deciphered via MT(main_key + i) and (offset, size) deciphered
 /// with the shared Blowfish instance.
-fn parse_int_encrypted(data: &[u8], count: usize) -> Result<IntArchive> {
+fn parse_int_encrypted(data: &[u8], count: usize, main_key: Option<&str>) -> Result<IntArchive> {
     if count <= 1 {
         return Err(bad(4, "entries beyond __key__.dat", &count.to_string()));
     }
@@ -138,7 +138,7 @@ fn parse_int_encrypted(data: &[u8], count: usize) -> Result<IntArchive> {
     let mut tw = MersenneTwister::new(seed);
     let bf_key = tw.rand().to_le_bytes();
     let blowfish = Blowfish::new(&bf_key);
-    let main_key = main_key_from_env()?;
+    let main_key = main_key_from_option(main_key)?;
     let mut entries = Vec::with_capacity(count - 1);
     for i in 1..count {
         let p = 8 + i * RECORD_SIZE;
@@ -218,6 +218,20 @@ impl EngineAdapter for CatsystemAdapter {
         "catsystem"
     }
 
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Full,
+            required_keys: vec![KeySpec {
+                name: "VNFORGE_CATSYSTEM_KEY",
+                description: "hex u32 per-game main key (name-cipher seed), needed only \
+for the encrypted Frontwing INT variant",
+                format: KeyFormat::Text,
+            }],
+        }
+    }
+
     fn probe(&self, path: &Path) -> Option<Detection> {
         let head = vnforge_core::probe_prefix(path, 4);
         if head.as_slice() == MAGIC {
@@ -229,9 +243,15 @@ impl EngineAdapter for CatsystemAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let arc = parse_int(&data)?;
+        let key = ctx.options.get("VNFORGE_CATSYSTEM_KEY");
+        let arc = parse_int(&data, key)?;
         let mut files = 0usize;
         let mut total_bytes = 0u64;
         for e in &arc.entries {
@@ -248,19 +268,27 @@ impl EngineAdapter for CatsystemAdapter {
         })
     }
 
-    fn extract_text(&self, input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, input: &Path, ctx: &OpContext) -> Result<Vec<TextEntry>> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
-        let arc = parse_int(&data)?;
+        let key = ctx.options.get("VNFORGE_CATSYSTEM_KEY");
+        let arc = parse_int(&data, key)?;
         text_entries(&data, &arc)
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
             return Ok(());
         }
-        let arc = parse_int(&data)?;
+        let key = ctx.options.get("VNFORGE_CATSYSTEM_KEY");
+        let arc = parse_int(&data, key)?;
         // Rebuild with the standard v2 layout (0x40 names), translations
         // applied to .cst scripts (Shift-JIS re-encoded).
         let mut items: Vec<(String, Vec<u8>)> = Vec::new();
@@ -405,7 +433,11 @@ mod tests {
                 tempfile::tempdir().unwrap().path(),
             )
             .unwrap_err();
-        assert!(matches!(err, VnforgeError::Engine { .. }), "got {err:?}");
+        assert!(
+            matches!(err, VnforgeError::MissingKey { variable, .. } if variable == "VNFORGE_CATSYSTEM_KEY"),
+            "got {err:?}"
+        );
+        assert!(err.to_string().contains("VNFORGE_CATSYSTEM_KEY"), "{err}");
     }
 
     #[test]
@@ -415,10 +447,14 @@ mod tests {
         // Overwrite first record's name with __key__.dat marker.
         let marker = b"__key__.dat\0";
         enc[8..8 + marker.len()].copy_from_slice(marker);
-        let err = parse_int(&enc).unwrap_err();
-        let msg = format!("{err:?}");
+        let err = parse_int(&enc, None).unwrap_err();
+        // Without VNFORGE_CATSYSTEM_KEY the encrypted branch reports the
+        // missing key; with a key set it would report the marker/garbage
+        // parse failure instead.
         assert!(
-            msg.contains("__key__") || matches!(err, VnforgeError::Engine { .. }),
+            matches!(err, VnforgeError::MissingKey { variable, .. }
+                if variable == "VNFORGE_CATSYSTEM_KEY")
+                || matches!(err, VnforgeError::Engine { .. }),
             "got: {err:?}"
         );
     }
@@ -428,7 +464,7 @@ mod tests {
         let data = std::fs::read(fixture("catsystem.int")).unwrap();
         let mut bad_data = data.clone();
         bad_data[0] = b'X';
-        let err = parse_int(&bad_data).unwrap_err();
+        let err = parse_int(&bad_data, None).unwrap_err();
         assert!(matches!(err, VnforgeError::Parse { .. }));
     }
 }

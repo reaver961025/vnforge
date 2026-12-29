@@ -20,8 +20,8 @@
 use std::path::Path;
 
 use vnforge_core::{
-    write_entry, Detection, EngineAdapter, Result, TextEntry, TranslationMap, UnpackReport,
-    VnforgeError,
+    write_entry, Capabilities, Detection, EngineAdapter, OpContext, Result, Support, TextEntry,
+    TranslationMap, UnpackReport, VnforgeError,
 };
 
 fn bad(offset: u64, expected: &str, found: &str) -> VnforgeError {
@@ -71,7 +71,11 @@ fn parse_fvp(data: &[u8]) -> Result<FvpArc> {
         let offset = le32(data, at + 4)? as u64;
         let size = le32(data, at + 8)? as u64;
         if name_offset > names_blob.len() {
-            return Err(bad(at as u64, "name offset within names blob", "out of bounds"));
+            return Err(bad(
+                at as u64,
+                "name offset within names blob",
+                "out of bounds",
+            ));
         }
         let name_bytes = names_blob
             .get(name_offset..)
@@ -93,7 +97,10 @@ fn parse_fvp(data: &[u8]) -> Result<FvpArc> {
             size,
         });
     }
-    Ok(FvpArc { entries, names_size })
+    Ok(FvpArc {
+        entries,
+        names_size,
+    })
 }
 
 /// Reference smart-mode rename: OggS payload -> `.ogg` suffix.
@@ -113,6 +120,15 @@ pub struct FvpAdapter;
 impl EngineAdapter for FvpAdapter {
     fn id(&self) -> vnforge_core::EngineId {
         "fvp"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            unpack: Support::Full,
+            repack: Support::Full,
+            extract_text: Support::Unsupported,
+            required_keys: Vec::new(),
+        }
     }
 
     fn probe(&self, path: &Path) -> Option<Detection> {
@@ -145,7 +161,12 @@ impl EngineAdapter for FvpAdapter {
         None
     }
 
-    fn unpack(&self, input: &Path, output_dir: &Path) -> Result<UnpackReport> {
+    fn unpack_with(
+        &self,
+        input: &Path,
+        output_dir: &Path,
+        _ctx: &OpContext,
+    ) -> Result<UnpackReport> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         let arc = parse_fvp(&data)?;
         let mut files = 0usize;
@@ -169,7 +190,7 @@ impl EngineAdapter for FvpAdapter {
         })
     }
 
-    fn extract_text(&self, _input: &Path) -> Result<Vec<TextEntry>> {
+    fn extract_text_with(&self, _input: &Path, _ctx: &OpContext) -> Result<Vec<TextEntry>> {
         // Audio-only engine (roadmap: "fvp-rs (audio)"): no text layer.
         Err(VnforgeError::Unsupported {
             engine: "fvp",
@@ -177,7 +198,13 @@ impl EngineAdapter for FvpAdapter {
         })
     }
 
-    fn repack(&self, input: &Path, translations: &TranslationMap, output: &Path) -> Result<()> {
+    fn repack_with(
+        &self,
+        input: &Path,
+        translations: &TranslationMap,
+        output: &Path,
+        _ctx: &OpContext,
+    ) -> Result<()> {
         let data = std::fs::read(input).map_err(|e| VnforgeError::io(input, e))?;
         if translations.is_empty() {
             std::fs::write(output, &data).map_err(|e| VnforgeError::io(output, e))?;
@@ -244,7 +271,10 @@ mod tests {
         // empty first name
         let mut bad_name = data.clone();
         bad_name[8..12].copy_from_slice(&9999u32.to_le_bytes());
-        assert!(matches!(parse_fvp(&bad_name), Err(VnforgeError::Parse { .. })));
+        assert!(matches!(
+            parse_fvp(&bad_name),
+            Err(VnforgeError::Parse { .. })
+        ));
     }
 
     #[test]
