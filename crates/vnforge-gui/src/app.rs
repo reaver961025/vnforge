@@ -15,8 +15,8 @@ use vnforge_core::{
 use crate::keydialog::KeyDialog;
 use crate::preview::{decode_entry_preview, hex_dump, Preview, MAX_INLINE_ENTRY};
 use crate::state::{
-    human_bytes, sort_rows, visible_indices, Job, Outcome, Retry, RowDisplay, RunningOp, Sort,
-    WorkerMsg, MAX_VISIBLE_ROWS,
+    human_bytes, short_text, sort_rows, visible_indices, Job, Mode, Outcome, Retry, RowDisplay,
+    RunningOp, Sort, TranslateState, WorkerMsg, MAX_VISIBLE_ROWS,
 };
 use crate::worker;
 
@@ -54,14 +54,25 @@ pub struct Gui {
     repack_output: Option<PathBuf>,
     key_dialog: Option<KeyDialog>,
 
+    // Translation editor: exists only for the currently open archive.
+    mode: Mode,
+    texts: Option<TranslateState>,
+
     status: String,
     error: Option<String>,
     /// `vnforge-gui [archive]`: opened on the first `logic` call.
     boot_path: Option<PathBuf>,
+    /// `vnforge-gui archive --translate`: extract text right after the
+    /// open and land in the editor. Consumed once.
+    boot_translate: bool,
 }
 
 impl Gui {
-    pub fn new(cc: &eframe::CreationContext<'_>, boot_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        boot_path: Option<PathBuf>,
+        boot_translate: bool,
+    ) -> Self {
         theme::apply(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         let cjk = crate::fonts::install_cjk_fonts(&cc.egui_ctx);
@@ -93,9 +104,12 @@ impl Gui {
             last_job: None,
             repack_output: None,
             key_dialog: None,
+            mode: Mode::default(),
+            texts: None,
             status,
             error: None,
             boot_path,
+            boot_translate,
         }
     }
 
@@ -125,6 +139,10 @@ impl Gui {
         self.preview_tex = None;
         self.error = None;
         self.filter.clear();
+        // Text ids belong to the previous archive: repacking the new one
+        // with those translations would be silent nonsense.
+        self.texts = None;
+        self.mode = Mode::Browse;
         self.spawn_job(ctx, Job::Open { input: path });
     }
 
@@ -169,6 +187,16 @@ impl Gui {
                     self.selected = Some(0);
                     self.load_preview(ctx, 0);
                 }
+                // `vnforge-gui archive --translate`: chain extract-text
+                // once the open lands, so the app boots in the editor.
+                if self.boot_translate {
+                    self.boot_translate = false;
+                    let input = self.path.clone();
+                    let engine = self.detection.as_ref().map(|d| d.engine);
+                    if let (Some(input), Some(engine)) = (input, engine) {
+                        self.spawn_job(ctx, Job::ExtractText { input, engine });
+                    }
+                }
             }
             Ok(Outcome::Unpacked(report)) => {
                 self.status = format!(
@@ -179,7 +207,15 @@ impl Gui {
                 );
             }
             Ok(Outcome::TextExtracted(entries)) => {
+                // Keep the CLI-compatible JSON artifact next to the
+                // archive, then hand the entries to the editor.
                 self.save_text_json(&entries);
+                let n = entries.len();
+                self.texts = Some(TranslateState::new(entries));
+                self.mode = Mode::Translate;
+                self.status = format!(
+                    "{n} entradas de texto — edita las traducciones (el JSON quedó junto al archivo)"
+                );
             }
             Ok(Outcome::Repacked) => {
                 let out = self
@@ -665,6 +701,27 @@ impl Gui {
                 }
             }
         });
+        // Mode tabs: the translation editor exists only while `texts`
+        // holds an extraction of the *currently open* archive.
+        if self.texts.is_some() {
+            ui.space_inline();
+            ui.horizontal(|ui| {
+                let count = self.texts.as_ref().map_or(0, TranslateState::len);
+                if self.mode == Mode::Browse {
+                    let _ = ui.add(modern_egui::theme::StyledButton::primary("Explorar"));
+                    if ui.ghost_button(format!("Traducciones ({count})")).clicked() {
+                        self.mode = Mode::Translate;
+                    }
+                } else {
+                    if ui.ghost_button("Explorar").clicked() {
+                        self.mode = Mode::Browse;
+                    }
+                    let _ = ui.add(modern_egui::theme::StyledButton::primary(format!(
+                        "Traducciones ({count})"
+                    )));
+                }
+            });
+        }
     }
 
     fn begin_repack(&mut self, ctx: &egui::Context, input: PathBuf, engine: &'static str) {
@@ -878,6 +935,245 @@ impl Gui {
             }
         }
     }
+
+    // ------------------------------------------------------------------
+    // Translation editor
+    // ------------------------------------------------------------------
+
+    /// Toolbar + entry table of the translation view (central panel).
+    fn translate_view(&mut self, ui: &mut egui::Ui) {
+        let Some(texts) = &mut self.texts else {
+            ui.muted_label("Extrae el texto para empezar a traducir.".to_owned());
+            return;
+        };
+        let busy = self.running.is_some();
+        // Button intents are flags: the actions need &mut self, and the
+        // toolbar closure already holds the `texts` borrow.
+        let mut do_import = false;
+        let mut do_export = false;
+        let mut do_repack = false;
+        ui.horizontal(|ui| {
+            ui.text_input_hint_with_width(
+                &mut texts.filter,
+                "Filtrar por id o texto…",
+                InputWidth::Fill,
+            );
+            let (done, total) = (texts.translated_count(), texts.len());
+            let p = Palette::of(ui.ctx());
+            ui.colored_label(
+                if done == total { p.success } else { p.warning },
+                format!("{done}/{total} traducidas"),
+            );
+            if ui.ghost_button("Importar JSON…").clicked() {
+                do_import = true;
+            }
+            let can_save = total > 0 && !busy;
+            if ui
+                .add_enabled(
+                    can_save,
+                    modern_egui::theme::StyledButton::secondary("Guardar JSON"),
+                )
+                .clicked()
+            {
+                do_export = true;
+            }
+            let can_repack = total > 0 && !busy;
+            if ui
+                .add_enabled(
+                    can_repack,
+                    modern_egui::theme::StyledButton::primary("Reempaquetar"),
+                )
+                .clicked()
+            {
+                do_repack = true;
+            }
+        });
+        if do_import {
+            self.import_translations();
+        }
+        if do_export {
+            self.export_translations();
+        }
+        if do_repack {
+            self.repack_from_editor(ui.ctx());
+        }
+        ui.space_inline();
+
+        // Immutable borrow for the table; the editor below mutates only
+        // after this borrow ends.
+        let mut clicked = None;
+        {
+            let Some(texts) = &self.texts else { return };
+            let selected = texts.selected;
+            let vis = texts.visible_indices();
+            if vis.is_empty() {
+                ui.muted_label("Sin entradas que coincidan con el filtro.".to_owned());
+                return;
+            }
+            let p = Palette::of(ui.ctx());
+            egui_extras::TableBuilder::new(ui)
+                .striped(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(egui_extras::Column::exact(26.0))
+                .column(egui_extras::Column::exact(56.0))
+                .column(egui_extras::Column::remainder())
+                .column(egui_extras::Column::remainder())
+                .header(26.0, |mut header| {
+                    header.col(|ui| {
+                        ui.strong("");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Id");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Original");
+                    });
+                    header.col(|ui| {
+                        ui.strong("Traducción");
+                    });
+                })
+                .body(|mut body| {
+                    for i in vis {
+                        body.row(24.0, |mut r| {
+                            let entry = &texts.entries[i];
+                            let tr = &texts.translations[i];
+                            let translated = !tr.trim().is_empty();
+                            r.col(|ui| {
+                                let (mark, color) = if translated {
+                                    ("●", p.success)
+                                } else {
+                                    ("○", p.text)
+                                };
+                                ui.colored_label(color, mark);
+                            });
+                            r.col(|ui| {
+                                let label = short_text(&entry.id, 12);
+                                let resp = ui.selectable_label(selected == Some(i), label);
+                                if resp.clicked() {
+                                    clicked = Some(i);
+                                }
+                            });
+                            r.col(|ui| {
+                                let label = short_text(&entry.source, 64);
+                                let resp = ui.selectable_label(selected == Some(i), label);
+                                if resp.clicked() {
+                                    clicked = Some(i);
+                                }
+                            });
+                            r.col(|ui| {
+                                let label = short_text(tr, 64);
+                                let resp = ui.selectable_label(selected == Some(i), label);
+                                if resp.clicked() {
+                                    clicked = Some(i);
+                                }
+                            });
+                        });
+                    }
+                });
+        }
+        if let Some(i) = clicked {
+            if let Some(texts) = &mut self.texts {
+                texts.selected = Some(i);
+            }
+        }
+    }
+
+    /// Bottom editor for the selected entry: original above (read-only),
+    /// multiline translation below. Shown as its own resizable panel.
+    fn translate_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(texts) = &mut self.texts else {
+            return;
+        };
+        let Some(i) = texts.selected else {
+            ui.muted_label("Selecciona una entrada de la tabla.".to_owned());
+            return;
+        };
+        if i >= texts.len() {
+            return;
+        }
+        ui.card(|ui| {
+            ui.strong_label(short_text(&texts.entries[i].id, 80));
+            if let Some(ctx) = &texts.entries[i].context {
+                ui.metadata_label(short_text(ctx, 120));
+            }
+            ui.muted_label(texts.entries[i].source.clone());
+        });
+        ui.space_inline();
+        // Disjoint fields through the same &mut: `entries` stays
+        // immutable, `translations` is what the TextEdit mutates.
+        egui::TextEdit::multiline(&mut texts.translations[i])
+            .hint_text("escribe la traducción…")
+            .desired_width(f32::INFINITY)
+            .desired_rows(4)
+            .show(ui);
+    }
+
+    /// Import a translations JSON over the current entries (by id).
+    fn import_translations(&mut self) {
+        let Some(json_path) = rfd::FileDialog::new()
+            .add_filter("Traducciones JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let parsed = std::fs::read_to_string(&json_path)
+            .map_err(|e| VnforgeError::io(&json_path, e))
+            .and_then(|s| translations_from_json(&s));
+        match parsed {
+            Ok(map) => {
+                if let Some(texts) = &mut self.texts {
+                    let matched = texts.apply_map(&map);
+                    self.status = format!(
+                        "Importadas {matched} traducciones de {}",
+                        json_path.display()
+                    );
+                }
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// Write the editor document next to the archive (same `_text.json`
+    /// artifact the extract step produces).
+    fn export_translations(&mut self) {
+        let Some(texts) = &self.texts else {
+            return;
+        };
+        let out = self.sibling_path("_text.json");
+        let json = texts.export_json();
+        match std::fs::write(&out, json).map_err(|e| VnforgeError::io(&out, e)) {
+            Ok(()) => {
+                self.status = format!(
+                    "{} entradas ({} traducidas) → {}",
+                    texts.len(),
+                    texts.translated_count(),
+                    out.display()
+                )
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    /// Repack straight from the edits — no file round-trip.
+    fn repack_from_editor(&mut self, ctx: &egui::Context) {
+        let (Some(input), Some(detection)) = (self.path.clone(), self.detection.as_ref()) else {
+            return;
+        };
+        let Some(texts) = &self.texts else {
+            return;
+        };
+        let output = self.repack_target();
+        self.repack_output = Some(output.clone());
+        self.spawn_job(
+            ctx,
+            Job::Repack {
+                input,
+                translations: Arc::new(texts.build_map()),
+                output,
+                engine: detection.engine,
+            },
+        );
+    }
 }
 
 impl eframe::App for Gui {
@@ -898,20 +1194,28 @@ impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         egui::Panel::bottom("status-bar").show(ui, |ui| self.status_bar(ui));
+        // Above the status bar, only while the editor has content.
+        if self.mode == Mode::Translate && self.texts.is_some() {
+            egui::Panel::bottom("translate-editor")
+                .default_size(190.0)
+                .min_size(120.0)
+                .resizable(true)
+                .show(ui, |ui| self.translate_editor(ui));
+        }
         if self.handle.is_some() {
             egui::Panel::top("header").show(ui, |ui| self.header(ui));
-            egui::Panel::right("preview")
-                .default_size(460.0)
-                .min_size(320.0)
-                .resizable(true)
-                .show(ui, |ui| self.preview_panel(ui));
-        }
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.handle.is_some() {
-                self.browser(ui);
-            } else {
-                self.welcome(ui);
+            if self.mode == Mode::Browse {
+                egui::Panel::right("preview")
+                    .default_size(460.0)
+                    .min_size(320.0)
+                    .resizable(true)
+                    .show(ui, |ui| self.preview_panel(ui));
             }
+        }
+        egui::CentralPanel::default().show(ui, |ui| match (self.mode, self.handle.is_some()) {
+            (Mode::Browse, true) => self.browser(ui),
+            (Mode::Browse, false) => self.welcome(ui),
+            (Mode::Translate, _) => self.translate_view(ui),
         });
         self.show_key_dialog(&ctx);
     }

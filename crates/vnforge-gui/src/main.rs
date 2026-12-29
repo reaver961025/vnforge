@@ -22,9 +22,14 @@ mod state;
 mod worker;
 
 fn main() -> eframe::Result {
-    // `vnforge-gui [archive]` opens the archive right away (detection
-    // decides the engine) — the same drop-the-file flow, scriptable.
-    let boot_path = std::env::args().nth(1).map(std::path::PathBuf::from);
+    // `vnforge-gui [archive] [--translate]` opens the archive right away
+    // (detection decides the engine) — the same drop-the-file flow,
+    // scriptable. `--translate` additionally runs extract-text on boot
+    // and lands in the translation editor.
+    let mut args = std::env::args();
+    let _bin = args.next();
+    let boot_path = args.next().map(std::path::PathBuf::from);
+    let boot_translate = args.next().as_deref() == Some("--translate");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 720.0])
@@ -34,6 +39,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "vnforge",
         options,
-        Box::new(|cc| Ok(Box::new(app::Gui::new(cc, boot_path)))),
+        Box::new(|cc| Ok(Box::new(app::Gui::new(cc, boot_path, boot_translate)))),
     )
 }

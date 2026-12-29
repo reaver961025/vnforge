@@ -209,6 +209,17 @@ folds the values into `EngineOptions` and retries the operation:
 
 ![Key dialog](docs/screenshots/key-dialog.png)
 
+Translation editor — after **Extraer texto** the app gains a
+`Traducciones` tab: the extracted entries in a filterable original→traducción
+table (translated rows marked ●), a multiline editor for the selected entry
+with its id/context, an import/export JSON that round-trips through the same
+`translations_from_json` as the CLI, and a **Reempaquetar** that applies the
+edits straight into a new archive — no external editor needed. Entries left
+blank keep their original text (blank = not yet translated, never an erasure);
+`vnforge-gui archive.xp3 --translate` boots straight into the editor:
+
+![Translation editor](docs/screenshots/translate-editor.png)
+
 Unpack / extract-text / repack run on worker threads with a progress bar
 (current/total + entry name) and a working **Cancelar** button (cancellation is
 best-effort between entries — the status bar says when an output may be

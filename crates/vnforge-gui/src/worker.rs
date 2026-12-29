@@ -380,4 +380,90 @@ mod tests {
         }
         assert!(!out.exists());
     }
+
+    #[test]
+    fn editor_flow_translate_and_repack_lands_in_the_archive() {
+        // The milestone-2 promise, headless: extract → edit in the
+        // TranslateState → repack with the edited map → the packed script
+        // inside the new archive carries the translation.
+        let reg = registry();
+        let input = fixture("kirikiri.xp3");
+        let entries = match run_job(
+            &reg,
+            &Job::ExtractText {
+                input: input.clone(),
+                engine: "kirikiri",
+            },
+            EngineOptions::new(),
+            None,
+            CancelToken::new(),
+        ) {
+            Ok(Outcome::TextExtracted(entries)) => entries,
+            other => panic!("expected extraction, got {other:?}"),
+        };
+        let mut editor = crate::state::TranslateState::new(entries);
+        let line_two = editor
+            .entries
+            .iter()
+            .position(|e| e.id == "first.ks:2")
+            .expect("extract ids are stable (first.ks:2)");
+        // Full-width Latin: representable in Shift-JIS, so the patched
+        // line survives the encode → decode comparison verbatim.
+        editor.translations[line_two] = "Ｈｏｌａ！".into();
+        assert_eq!(editor.translated_count(), 1);
+
+        let out = tempfile::tempdir().unwrap().keep().join("repacked.xp3");
+        let repack = run_job(
+            &reg,
+            &Job::Repack {
+                input: input.clone(),
+                translations: Arc::new(editor.build_map()),
+                output: out.clone(),
+                engine: "kirikiri",
+            },
+            EngineOptions::new(),
+            None,
+            CancelToken::new(),
+        );
+        assert!(repack.is_ok(), "repack: {repack:?}");
+
+        // Verify inside the repacked archive: the patched script must
+        // carry the translation. extract-text can't verify this — it
+        // filters lines by Japanese content, so a fully translated
+        // (Latin) line legitimately disappears from re-extraction.
+        // Read the script bytes through the browse handle instead.
+        let handle = match run_job(
+            &reg,
+            &Job::Open { input: out.clone() },
+            EngineOptions::new(),
+            None,
+            CancelToken::new(),
+        ) {
+            Ok(Outcome::Opened { handle, .. }) => handle,
+            other => panic!("re-open of the repacked archive failed: {other:?}"),
+        };
+        let ks = handle
+            .entries()
+            .iter()
+            .position(|e| e.name.ends_with("first.ks"))
+            .expect("script survived in the repacked archive");
+        let bytes = handle.read_entry(ks).expect("read the patched script");
+        let decoded = vnforge_core::TextEncoding::ShiftJis.decode(&bytes);
+        assert!(
+            decoded.contains("Ｈｏｌａ！"),
+            "the patched script must carry the translation, got: {decoded:?}"
+        );
+        // Regression for the erasure bug: entries left blank in the
+        // editor must keep their original Japanese — an all-blank map
+        // is a no-op, not a wipe.
+        assert!(
+            decoded.contains("コンパイル後に作成された物です"),
+            "untouched lines must survive, got: {decoded:?}"
+        );
+        assert!(
+            decoded.contains("【選択肢１】"),
+            "untouched lines must survive, got: {decoded:?}"
+        );
+        std::fs::remove_file(out).ok();
+    }
 }

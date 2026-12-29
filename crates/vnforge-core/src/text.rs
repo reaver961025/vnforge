@@ -92,6 +92,12 @@ pub fn entries_to_json(entries: &[TextEntry]) -> String {
 /// Parse a TranslationMap previously written as JSON.
 /// Accepts both a bare `{"id": "translation"}` object and the
 /// `{"entries": [{"id":..,"translation":..}]}` schema used by extract-text.
+///
+/// Blank translations are **skipped**, not mapped to `""`: the extract
+/// schema represents an untranslated line as a missing-or-empty
+/// `translation` field, and repacking with a present-but-empty value
+/// would erase the original line. An empty map means "nothing to
+/// change", which keeps the extract → repack round-trip lossless.
 pub fn translations_from_json(json: &str) -> crate::Result<TranslationMap> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| crate::VnforgeError::Translation(e.to_string()))?;
@@ -107,12 +113,16 @@ pub fn translations_from_json(json: &str) -> crate::Result<TranslationMap> {
                         .get("translation")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
-                    map.insert(id.to_string(), t.to_string());
+                    if !t.trim().is_empty() {
+                        map.insert(id.to_string(), t.to_string());
+                    }
                 }
             } else {
                 for (k, v) in obj {
                     if let Some(s) = v.as_str() {
-                        map.insert(k.clone(), s.to_string());
+                        if !s.trim().is_empty() {
+                            map.insert(k.clone(), s.to_string());
+                        }
                     }
                 }
             }
@@ -126,7 +136,9 @@ pub fn translations_from_json(json: &str) -> crate::Result<TranslationMap> {
                     .get("translation")
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                map.insert(id.to_string(), t.to_string());
+                if !t.trim().is_empty() {
+                    map.insert(id.to_string(), t.to_string());
+                }
             }
         }
         _ => {
@@ -189,6 +201,29 @@ mod tests {
             let map = translations_from_json(doc).unwrap();
             assert_eq!(map.get("first.ks:1").map(String::as_str), Some("hola"));
         }
+    }
+
+    #[test]
+    fn blank_translations_are_skipped_not_erased() {
+        // Regression: an extract document represents an untranslated line
+        // as a missing-or-empty `translation` field. A present-but-empty
+        // value used to land in the map and repack would then replace
+        // the original line with "" — erasing the script. Blank must
+        // mean "keep the original", in every accepted schema.
+        let a = r#"{"first.ks:1": "", "first.ks:2": "hola", "x:1": "  "}"#;
+        let b = r#"{"entries":[{"id":"first.ks:1"},{"id":"first.ks:2","translation":"hola"},{"id":"x:1","translation":""}]}"#;
+        let c =
+            r#"[{"id":"first.ks:1","translation":""},{"id":"first.ks:2","translation":"hola"}]"#;
+        for doc in [a, b, c] {
+            let map = translations_from_json(doc).unwrap();
+            assert_eq!(map.len(), 1, "only the real translation: {map:?}");
+            assert_eq!(map.get("first.ks:2").map(String::as_str), Some("hola"));
+        }
+        // Consequence: extract → repack with the untouched document is a
+        // no-op map (the byte-identical round-trip path), never an erasure.
+        let extracted =
+            r#"[{"id":"a:1","source":"こんにちは","context":null,"encoding":"shift_jis"}]"#;
+        assert!(translations_from_json(extracted).unwrap().is_empty());
     }
 
     #[test]

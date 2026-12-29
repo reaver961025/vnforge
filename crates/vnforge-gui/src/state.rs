@@ -118,6 +118,122 @@ pub struct RunningOp {
     pub last: Option<ProgressEvent>,
 }
 
+/// Which central view is active. Translate exists only while `texts`
+/// holds an extraction of the *currently open* archive (opening another
+/// archive drops them — ids belong to that archive).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Browse,
+    Translate,
+}
+
+/// Pure editing state for the translation view: the extracted entries
+/// plus one editable translation string per entry (parallel `Vec` — core
+/// types stay immutable).
+pub struct TranslateState {
+    pub entries: Vec<TextEntry>,
+    pub translations: Vec<String>,
+    pub selected: Option<usize>,
+    pub filter: String,
+}
+
+impl TranslateState {
+    pub fn new(entries: Vec<TextEntry>) -> Self {
+        let n = entries.len();
+        Self {
+            entries,
+            translations: vec![String::new(); n],
+            selected: if n > 0 { Some(0) } else { None },
+            filter: String::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Entries with a non-blank translation.
+    pub fn translated_count(&self) -> usize {
+        self.translations
+            .iter()
+            .filter(|t| !t.trim().is_empty())
+            .count()
+    }
+
+    /// The repack input: only entries with a real translation — exactly
+    /// the map `vnforge_core::translations_from_json` builds from the
+    /// exported file (which skips blank fields). Passing a blank value
+    /// through would make repack erase the original line, and an
+    /// all-blank editor would be a no-op map, keeping the round-trip
+    /// lossless.
+    pub fn build_map(&self) -> TranslationMap {
+        self.entries
+            .iter()
+            .zip(&self.translations)
+            .filter(|(_, t)| !t.trim().is_empty())
+            .map(|(e, t)| (e.id.clone(), t.clone()))
+            .collect()
+    }
+
+    /// Merge an imported map by id; returns how many entries matched.
+    pub fn apply_map(&mut self, map: &TranslationMap) -> usize {
+        let mut matched = 0;
+        for (i, e) in self.entries.iter().enumerate() {
+            if let Some(t) = map.get(&e.id) {
+                self.translations[i] = t.clone();
+                matched += 1;
+            }
+        }
+        matched
+    }
+
+    /// Export document: the extract schema with the translation field
+    /// added, so it round-trips through `translations_from_json` and
+    /// stays human-readable (source kept as reference).
+    pub fn export_json(&self) -> String {
+        let doc: Vec<serde_json::Value> = self
+            .entries
+            .iter()
+            .zip(&self.translations)
+            .map(|(e, t)| {
+                serde_json::json!({
+                    "id": e.id,
+                    "source": e.source,
+                    "context": e.context,
+                    "translation": t,
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&doc).expect("JSON of strings is always serializable")
+    }
+
+    /// Row indices matching the filter over id, source and translation
+    /// (case-insensitive substring), capped at [`MAX_VISIBLE_ROWS`].
+    pub fn visible_indices(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut out = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            if out.len() >= MAX_VISIBLE_ROWS {
+                break;
+            }
+            let tr = self.translations.get(i).map(String::as_str).unwrap_or("");
+            if needle.is_empty()
+                || e.id.to_lowercase().contains(&needle)
+                || e.source.to_lowercase().contains(&needle)
+                || tr.to_lowercase().contains(&needle)
+            {
+                out.push(i);
+            }
+        }
+        out
+    }
+}
+
 /// The table never lays out more than this many rows per frame
 /// (egui_extras has no virtualization; filter or unpack huge archives).
 pub const MAX_VISIBLE_ROWS: usize = 2000;
@@ -211,6 +327,20 @@ pub fn human_bytes(n: u64) -> String {
         format!("{:.1} KiB", v / KI)
     } else {
         format!("{n} B")
+    }
+}
+
+/// Single-line, char-count-truncated cell text: newlines become spaces
+/// (a `\n` inside a table cell blows up the row), over-long text gets
+/// an ellipsis. The full text stays in the bottom editor.
+pub fn short_text(s: &str, max_chars: usize) -> String {
+    let flat: String = s.replace(['\n', '\r'], " ");
+    if flat.chars().count() <= max_chars {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(max_chars).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -325,5 +455,100 @@ mod tests {
         assert_eq!(names(&rows), ["y", "x", "z"]);
         sort_rows(&mut rows, Sort::Natural);
         assert_eq!(names(&rows), ["x", "y", "z"]);
+    }
+
+    fn text_entry(id: &str, source: &str) -> TextEntry {
+        TextEntry {
+            id: id.to_owned(),
+            source: source.to_owned(),
+            context: None,
+            encoding: vnforge_core::TextEncoding::ShiftJis,
+        }
+    }
+
+    fn translate_state() -> TranslateState {
+        TranslateState::new(vec![
+            text_entry("first.ks:1", "こんにちは"),
+            text_entry("first.ks:2", "さようなら"),
+            text_entry("menu.txt:0", "スタート"),
+        ])
+    }
+
+    #[test]
+    fn translate_state_counts_and_selection() {
+        let st = translate_state();
+        assert_eq!(st.len(), 3);
+        assert_eq!(st.selected, Some(0), "lands on the first entry");
+        assert_eq!(st.translated_count(), 0);
+        let mut st = st;
+        st.translations[1] = "adiós".into();
+        st.translations[2] = "  ".into();
+        assert_eq!(st.translated_count(), 1, "blank != translated");
+    }
+
+    #[test]
+    fn build_map_matches_the_file_round_trip() {
+        // The GUI repack input must equal what the CLI/file flow builds
+        // from the exported JSON — blanks mean "keep the original" on
+        // both sides, so an untouched editor exports an empty map.
+        let mut st = translate_state();
+        st.translations[0] = "hola".into();
+        st.translations[2] = "  ".into(); // blank: not a translation
+        let json = st.export_json();
+        let parsed = vnforge_core::translations_from_json(&json).expect("core can parse");
+        assert_eq!(parsed, st.build_map());
+        assert_eq!(parsed.get("first.ks:1"), Some(&"hola".to_owned()));
+        assert!(parsed.get("first.ks:2").is_none());
+        assert!(parsed.get("menu.txt:0").is_none());
+    }
+
+    #[test]
+    fn export_keeps_source_for_humans() {
+        let st = translate_state();
+        let json = st.export_json();
+        assert!(json.contains("\"source\": \"こんにちは\""), "{json}");
+        assert!(json.contains("\"translation\": \"\""), "{json}");
+    }
+
+    #[test]
+    fn apply_map_merges_by_id_and_skips_unknown() {
+        let mut st = translate_state();
+        let mut map = TranslationMap::new();
+        map.insert("first.ks:2".into(), "adiós".into());
+        map.insert("other-archive:9".into(), "intruso".into());
+        let matched = st.apply_map(&map);
+        assert_eq!(matched, 1);
+        assert_eq!(st.translations[1], "adiós");
+        assert!(st.translations[0].is_empty());
+        assert_eq!(st.translated_count(), 1);
+    }
+
+    #[test]
+    fn translate_filter_covers_id_source_and_translation() {
+        let mut st = translate_state();
+        assert_eq!(st.visible_indices(), vec![0, 1, 2]);
+        st.filter = "KS:2".into(); // ids are lowercase; the needle isn't
+        assert_eq!(st.visible_indices(), vec![1]);
+        st.filter = "こんにちは".into();
+        assert_eq!(st.visible_indices(), vec![0]);
+        st.translations[2] = "empezar".into();
+        st.filter = "EMPEZAR".into();
+        assert_eq!(st.visible_indices(), vec![2]);
+        st.filter = "no-hay-nada".into();
+        assert!(st.visible_indices().is_empty());
+    }
+
+    #[test]
+    fn short_text_flattens_and_truncates_by_chars() {
+        assert_eq!(short_text("hola", 8), "hola");
+        assert_eq!(short_text("l\ní\nnea", 8), "l í nea");
+        // truncate on a char boundary — never mid-UTF-8
+        let long = "あ".repeat(50);
+        let short = short_text(&long, 10);
+        assert_eq!(short.chars().count(), 11); // 10 chars + ellipsis
+        assert!(short.ends_with('…'));
+        assert_eq!(short.trim_end_matches('…').chars().count(), 10);
+        // truncation happens after newline flattening, not before
+        assert_eq!(short_text("ab\ncd", 4), "ab c…");
     }
 }
