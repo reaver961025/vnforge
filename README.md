@@ -10,6 +10,10 @@ vnforge unpack   game.xp3 -o out/         # byte-faithful extraction
 vnforge extract-text game.xp3 -o text.json
 #   …translate text.json…
 vnforge repack   game.xp3 --translations text.json -o game_es.xp3
+vnforge unpack   game_enc.xp3 --key VNFORGE_KIRIKIRI_CRYPT=hash
+#   …or the GUI (drag & drop, entry browsing, previews, progress):
+cargo run -p vnforge-gui --release            # needs a desktop; Rust ≥ 1.95
+vnforge-gui game.xp3                          # same flow, scriptable boot
 ```
 
 ## Design credits
@@ -30,6 +34,13 @@ This project stands on the shoulders of these references (also cited inline in t
 | [siglus_rs](https://github.com/xmoezzz/siglus_rs) (xmoezzz) | Rust RealLive/AVG32/Siglus port: scenario headers, expression parser, scene packs, LZSS, angou keys |
 | [libsys4 / alice-tools](https://github.com/nunuhara/alice-tools) (nunuhara) | System 4 `.ain` section reader + version gates + MSG1 obfuscation + MT19937 framing |
 | [pylivemaker](https://github.com/pmrowla/pylivemaker) (pmrowla) | LiveMaker 3: exe trailer/VF directory, LSB command structs, TpWord glyph records, LNS decompiler |
+| [GARbro](https://github.com/morkt/GARbro) (morkt) | The cross-check baseline for ~half of the adapters: archive readers, `ICrypt` ciphers, keytables (Abogado, Marble, Tanuki) and its CanWrite=false verdicts |
+| [arcusmaximus/VNTranslationTools](https://github.com/arcusmaximus/VNTranslationTools) | C,system `ShSystem` + Tmr-Hiro `AdvSystemCode` + Whale script grammars |
+| [vagmr/Eagls_engine_tool](https://github.com/vagmr/Eagls_engine_tool) | EAGLS: IDX/PAK index cipher, DAT script layer |
+| [crskycode tool suites](https://github.com/crskycode) | AIL_Tools, WildBugTools, EdoireTools, NekoGameSDK_PackTool |
+| [marcussacana/EscudeEditor](https://github.com/marcussacana/EscudeEditor) + [bungaku-moe/LightvnTools](https://github.com/bungaku-moe/LightvnTools) + [minirop/nexas-datu8](https://github.com/minirop/nexas-datu8) | Escude BIN scripts, Light.vn `.vndat`, NeXAS `datu8` (Rust, verified line-by-line) |
+| [vn-tools/whale-tools](https://github.com/vn-tools/whale-tools) + [ZQF-ReVN](https://github.com/ZQF-ReVN) (RxPJADV, RxValkyria) | Whale v1/v2 tables, PJADV text ops, Valkyria SDT trampoline rebuild |
+| [lennylxx/gakuen_handsome](https://github.com/lennylxx/gakuen_handsome) + [Karaik/DebonosuWorks_Tools](https://github.com/Karaik/DebonosuWorks_Tools) + [mnakamura1337/engine_ikura](https://github.com/mnakamura1337/engine_ikura) | Famous Writer arc/src, Debonosu Lua-chunk `.scb`, Ikura GDL (Kaitai specs as executable references) |
 
 ## Supported engines
 
@@ -91,7 +102,7 @@ This project stands on the shoulders of these references (also cited inline in t
 | Famous Writer | `arc.fwd`, `src.fwd` | ✅ (arc: 16-byte XOR de-obfuscation, `#NNNN` entries, folder markers skipped; src verbatim) | ✅ arc (byte-identical empty; buildarc layout) / ⚠️ src same-size splices only (offset-table regenerator ships as a prebuilt exe in the reference) | ✅ src.fwd strings (parse.cpp opcode walk: setting groups + dialogue sub-string arrays, UTF-8, XOR keyed per INFO block) | lennylxx/gakuen_handsome `code/breakarc.cpp`/`buildarc.cpp`/`parse.cpp` + `src_fwd_file_analysis.txt`; **`VNFORGE_FAMOUSWRITER_KEY`** overrides the default 16-byte XOR key |
 | Abogado | `.DSK`+`.PFT`, `.PAK` | ✅ (pair via sibling PFT or **`VNFORGE_ABOGADO_INDEX`**, GARbro extension map; PAK substitution-decrypt with GARbro's keytable embedded) | ⚠️ verbatim-only (GARbro CanWrite=false) | ❌ SCF scripts undocumented | GARbro `ArcFormats/Abogado/ArcDSK.cs`/`ArcPAK.cs` + `keytable.dat` (embedded, MIT) |
 
-Detection: magic-number probe first (confidence 1.0); extension fallback (≤ 0.3). Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri`.
+Detection: magic-number probe first (confidence 1.0); structural validation as a stronger heuristic (≤ 0.5), plain extension fallback below that. Ties between adapters raise an ambiguity error listing candidates so you can force one with `--engine kirikiri` — the same mechanism the GUI uses for engine packs that legitimately overlap (e.g. a tiny `.dat` validating as both AIL and Tactics VisualCode).
 
 ## Encrypted archives & external keys
 
@@ -131,7 +142,8 @@ reading a protected entry is what prompts for it.
 | `VNFORGE_SIGLUS_SCENE_KEY` | Siglus | 512-hex-char replacement for the embedded 256-byte easy-angou table (per-title tables differ; the recovered reference table is the default). |
 | `VNFORGE_SIGLUS_STRING_CODEC` | Siglus | `xor` (default) or `plain` — how the `.ss` UTF-16 string pool is obfuscated. |
 | `VNFORGE_MINORI_GAME` | Minori | the per-game key table selector: MinoriEngine-Arch index (`0`..`25`, e.g. `1` = ef - the first tale (en)) or a name fragment. The `.paz` prefix (`scr`, `bg`, …) is taken from the file name like fuckpaz does. |
-| `VNFORGE_WHALE_TITLE` | Whale | the game title (CRC-64'd as CP932 in v2 archives, CRC-32 in v1) for the script-dword XOR key; alternatively `VNFORGE_WHALE_SCRIPT_HASH` with the hex key directly. Without either, script (type 2) entries raise a typed error naming the variables. |
+| `VNFORGE_WHALE_TITLE` | Whale | the game title (CRC-64'd as CP932 in v2 archives, CRC-32 in v1) for the script-dword XOR key. Without either key, script (type 2) entries raise a typed `MissingKey` error naming the variables. |
+| `VNFORGE_WHALE_SCRIPT_HASH` | Whale | the explicit hex script-key hash (u64) — the alternative to `VNFORGE_WHALE_TITLE` for titles you only know by hash. |
 | `VNFORGE_WHALE_NAMES` | Whale | path to a `.lst` file with one entry name per line (CRC-64'd on load) — the archives store hashes, not names, so non-script extraction needs the list (the reference's `--filenames`). |
 | `VNFORGE_MARBLE_KEY` | Marble | the per-game passphrase (ASCII/CP932) XORing the `.s` script entries of `*_data.mbl` archives (MARBLE-ENGINE-TOOL-KIT `Keys.cs` list). Without it the adapter falls back to GARbro's keyless byte-negation decode with a warning. |
 | `VNFORGE_PJADV_TEXTDATA` | PJADV | path to the `textdata.bin` companion when translating a loose `scenario.dat` (defaults to the same-directory sibling, eushully-style). |
@@ -158,6 +170,41 @@ Former gaps closed with the `LMScramble`/`TpScramble` port in
 own PRNG with `tests/fixtures/scramble_vectors.json`): the vff
 chunk-shuffled payloads (flags 2/3) and the LiveMaker Pro encrypted
 archive entries (compress types 2/3).
+
+## GUI (`vnforge-gui`)
+
+The egui frontend (eframe 0.38, rendered with the [modern-egui](https://github.com/marc0x71/modern-egui)
+theme) consumes exactly the embedded API of `vnforge-core` — no subprocesses, no
+environment mutation: `OpContext` (keys + progress + cancellation),
+`EngineAdapter::open()` handles for O(entry) browsing, `capabilities()` for the
+per-engine chips and the key forms, and the typed `MissingKey` error as the
+prompt trigger.
+
+Welcome screen — drag & drop or the file picker (rfd; on Linux it talks to the
+xdg-desktop-portal, so no GTK):
+
+![Welcome screen](docs/screenshots/welcome.png)
+
+Archive explorer — capabilities chips (✓ Full / ◐ Partial / ✕ Unsupported, with
+the limitation on hover), the entry table backed by the `OpenArchive` handle
+(filterable), and the preview pane: UTF-8 / UTF-16 / Shift-JIS auto-detected
+with an encoding label (hex fallback for binaries; entries over 16 MiB get a
+hint instead of stalling the frame):
+
+![Archive explorer](docs/screenshots/explorer.png)
+
+Key prompt — raised by the typed `MissingKey` error while previewing a
+protected entry, built from that engine's `capabilities().required_keys`
+(`KeyFormat` picks the widget: text, hex, file path, or a choice combo). Saving
+folds the values into `EngineOptions` and retries the operation:
+
+![Key dialog](docs/screenshots/key-dialog.png)
+
+Unpack / extract-text / repack run on worker threads with a progress bar
+(current/total + entry name) and a working **Cancelar** button (cancellation is
+best-effort between entries — the status bar says when an output may be
+partial). The screenshots above were captured with
+`scripts/capture_gui.sh` under Xvfb from the release build.
 
 ## Workspace layout
 
@@ -190,6 +237,10 @@ tests/fixtures/     # free-license fixtures + gen_fixtures.py generator
 | `serde`/`serde_json` | The normalized text JSON (`id`/`source`/`context`/`encoding`). |
 | `thiserror` | `VnforgeError::Parse { expected, found, offset }` — every parse failure names the byte offset, field and value; no panics on corrupt data. |
 | `tracing` | Structured warnings (checksum mismatches, unimplemented ops). |
+| `eframe`/`egui` + `modern-egui` | The GUI: glow renderer (the most forgiving on old GPUs/VMs), modern theme via one `theme::apply`, semantic buttons/cards/inputs. rfd (xdg-portal on Linux — no GTK) for native file dialogs. |
+
+**GUI MSRV note**: `vnforge-gui` targets Rust 1.95 (eframe 0.38); the rest of the
+workspace — core, engines, cli — still builds on 1.75.
 
 **Golden rule honored**: no engine-specific cipher/compression dependency in `vnforge-core`. The YPF name-scramble table lives inside the `yuris` module as data; future Blowfish/RC4 would be optional features of `vnforge-engines`, never of the core.
 
@@ -221,4 +272,4 @@ python3 tests/fixtures/gen_fixtures.py
 
 ## Status
 
-MVP complete per the roadmap: core + detection, three engines (Kirikiri full round-trip, Ren'Py full round-trip, YU-RIS unpack), CLI, tests. The embedded API is GUI-ready (OpContext, OpenArchive handles, capabilities, MissingKey) and the first GUI milestone ships as `vnforge-gui` (eframe/egui with the modern-egui theme — see "Workspace layout"): archive explorer + file flow. Still future work: the translation-editor GUI milestone, resource conversion (TLG/G00 → PNG), dynamic plugins (`abi_stable`).
+MVP complete per the roadmap, then two large growth passes: the embedded API (OpContext — keys/progress/cancellation, `OpenArchive` handles, per-engine `capabilities()`, typed `MissingKey`) and the first GUI milestone (`vnforge-gui`, egui + modern-egui — see the "GUI" section). **54 registered engines** across 27 legacy + 27 tier-2/3 adapters, 427 tests. Still future work: the translation-editor GUI milestone, resource conversion (TLG/G00 → PNG), dynamic plugins (`abi_stable`), and giving `ail` a structural probe (see the detection note under the engine table).
