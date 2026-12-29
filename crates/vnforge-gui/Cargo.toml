@@ -32,6 +32,21 @@ eframe = { version = "0.38", default-features = false, features = [
 egui = "0.38"
 egui_extras = "0.38"
 modern-egui = "0.3"
+# Image preview decode. Default features off: we opt in to exactly the
+# formats we can decode, and `preview::decode_image` enforces explicit
+# `image::Limits` so a hostile archive can't exhaust memory.
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "dds",
+    "gif",
+    "ico",
+    "jpeg",
+    "png",
+    "qoi",
+    "tga",
+    "tiff",
+    "webp",
+] }
 encoding_rs.workspace = true
 serde_json.workspace = true
 # rfd 0.15 defaults to the xdg-desktop-portal backend on Linux (no GTK);

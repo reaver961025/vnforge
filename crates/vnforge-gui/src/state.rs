@@ -30,6 +30,15 @@ pub enum Job {
         output: PathBuf,
         engine: &'static str,
     },
+    /// Decode one entry and write it to disk (the "Guardar entrada…"
+    /// action). Re-opens the archive on the worker thread so the job
+    /// stays self-contained — and inherits the key-retry flow.
+    SaveEntry {
+        input: PathBuf,
+        index: usize,
+        output: PathBuf,
+        engine: &'static str,
+    },
 }
 
 impl Job {
@@ -39,6 +48,7 @@ impl Job {
             Job::Unpack { .. } => "Desempaquetando",
             Job::ExtractText { .. } => "Extrayendo texto",
             Job::Repack { .. } => "Reempaquetando",
+            Job::SaveEntry { .. } => "Guardando entrada",
         }
     }
 }
@@ -53,6 +63,12 @@ pub enum Outcome {
     Unpacked(UnpackReport),
     TextExtracted(Vec<TextEntry>),
     Repacked,
+    /// One entry decoded to disk ("Guardar entrada…").
+    Saved {
+        name: String,
+        path: PathBuf,
+        bytes: u64,
+    },
 }
 
 /// Manual `Debug`: `OpenArchive` holds decoder closures and cannot
@@ -73,6 +89,9 @@ impl std::fmt::Debug for Outcome {
                 write!(f, "TextExtracted({} entries)", entries.len())
             }
             Outcome::Repacked => write!(f, "Repacked"),
+            Outcome::Saved { name, path, bytes } => {
+                write!(f, "Saved({name}, {bytes} bytes -> {})", path.display())
+            }
         }
     }
 }
@@ -102,6 +121,67 @@ pub struct RunningOp {
 /// The table never lays out more than this many rows per frame
 /// (egui_extras has no virtualization; filter or unpack huge archives).
 pub const MAX_VISIBLE_ROWS: usize = 2000;
+
+/// One visible row in the entry table. Pre-rendered strings so the
+/// table builder never borrows the app while drawing; the raw size is
+/// kept because [`Sort::SizeDesc`] needs a numeric comparison.
+pub struct RowDisplay {
+    pub index: usize,
+    pub name: String,
+    pub size: u64,
+    pub size_text: String,
+}
+
+/// Column order of the entry table. `Natural` = archive order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sort {
+    #[default]
+    Natural,
+    NameAsc,
+    NameDesc,
+    SizeDesc,
+}
+
+impl Sort {
+    /// Button order: Natural → Name↑ → Name↓ → Size↓ → Natural.
+    pub fn next(self) -> Self {
+        match self {
+            Sort::Natural => Sort::NameAsc,
+            Sort::NameAsc => Sort::NameDesc,
+            Sort::NameDesc => Sort::SizeDesc,
+            Sort::SizeDesc => Sort::Natural,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Natural => "Orden: archivo",
+            Sort::NameAsc => "Nombre ↑",
+            Sort::NameDesc => "Nombre ↓",
+            Sort::SizeDesc => "Tamaño ↓",
+        }
+    }
+}
+
+/// Sort the (already filtered) rows in place.
+pub fn sort_rows(rows: &mut [RowDisplay], sort: Sort) {
+    match sort {
+        Sort::Natural => rows.sort_by_key(|r| r.index),
+        Sort::NameAsc => rows.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.index.cmp(&b.index))
+        }),
+        Sort::NameDesc => rows.sort_by(|a, b| {
+            b.name
+                .to_lowercase()
+                .cmp(&a.name.to_lowercase())
+                .then(a.index.cmp(&b.index))
+        }),
+        Sort::SizeDesc => rows.sort_by(|a, b| b.size.cmp(&a.size).then(a.index.cmp(&b.index))),
+    }
+}
 
 /// Case-insensitive substring filter over entry names, capped at
 /// [`MAX_VISIBLE_ROWS`] matches.
@@ -185,5 +265,65 @@ mod tests {
         assert_eq!(job.label(), "Abriendo archivo");
         let clone = job.clone();
         assert!(matches!(clone, Job::Open { .. }));
+        let save = Job::SaveEntry {
+            input: PathBuf::from("/a.xp3"),
+            index: 2,
+            output: PathBuf::from("/tmp/out.png"),
+            engine: "kirikiri",
+        };
+        assert_eq!(save.label(), "Guardando entrada");
+        assert!(matches!(save.clone(), Job::SaveEntry { index: 2, .. }));
+    }
+
+    fn row(index: usize, name: &str, size: u64) -> RowDisplay {
+        RowDisplay {
+            index,
+            name: name.to_owned(),
+            size,
+            size_text: human_bytes(size),
+        }
+    }
+
+    fn names(rows: &[RowDisplay]) -> Vec<&str> {
+        rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    #[test]
+    fn sort_cycle_labels_and_order() {
+        assert_eq!(Sort::Natural.label(), "Orden: archivo");
+        assert_eq!(Sort::Natural.next(), Sort::NameAsc);
+        assert_eq!(Sort::NameAsc.next(), Sort::NameDesc);
+        assert_eq!(Sort::NameDesc.next(), Sort::SizeDesc);
+        assert_eq!(Sort::SizeDesc.next(), Sort::Natural);
+    }
+
+    #[test]
+    fn sort_by_name_is_case_insensitive_and_stable() {
+        let mut rows = vec![row(0, "b.png", 10), row(1, "A.PNG", 20), row(2, "a.txt", 5)];
+        sort_rows(&mut rows, Sort::NameAsc);
+        // "a.png" < "a.txt" < "b.png", case-insensitively
+        assert_eq!(names(&rows), ["A.PNG", "a.txt", "b.png"]);
+        sort_rows(&mut rows, Sort::NameDesc);
+        assert_eq!(names(&rows), ["b.png", "a.txt", "A.PNG"]);
+    }
+
+    #[test]
+    fn case_tied_names_fall_back_to_index() {
+        // "A.PNG" and "a.png" tie case-insensitively → archive order wins.
+        let mut rows = vec![row(0, "a.png", 1), row(1, "A.PNG", 2)];
+        sort_rows(&mut rows, Sort::NameAsc);
+        assert_eq!(names(&rows), ["a.png", "A.PNG"]);
+        let mut rows = vec![row(0, "A.PNG", 1), row(1, "a.png", 2)];
+        sort_rows(&mut rows, Sort::NameAsc);
+        assert_eq!(names(&rows), ["A.PNG", "a.png"]);
+    }
+
+    #[test]
+    fn sort_by_size_desc_keeps_index_tiebreak() {
+        let mut rows = vec![row(0, "x", 100), row(1, "y", 900), row(2, "z", 100)];
+        sort_rows(&mut rows, Sort::SizeDesc);
+        assert_eq!(names(&rows), ["y", "x", "z"]);
+        sort_rows(&mut rows, Sort::Natural);
+        assert_eq!(names(&rows), ["x", "y", "z"]);
     }
 }

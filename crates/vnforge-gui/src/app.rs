@@ -13,19 +13,12 @@ use vnforge_core::{
 };
 
 use crate::keydialog::KeyDialog;
-use crate::preview::{decode_preview, hex_dump, Preview, MAX_INLINE_ENTRY, MAX_PREVIEW_BYTES};
+use crate::preview::{decode_entry_preview, hex_dump, Preview, MAX_INLINE_ENTRY};
 use crate::state::{
-    human_bytes, visible_indices, Job, Outcome, Retry, RunningOp, WorkerMsg, MAX_VISIBLE_ROWS,
+    human_bytes, sort_rows, visible_indices, Job, Outcome, Retry, RowDisplay, RunningOp, Sort,
+    WorkerMsg, MAX_VISIBLE_ROWS,
 };
 use crate::worker;
-
-/// One visible row in the entry table (pre-rendered strings so the table
-/// builder never borrows the app while drawing).
-struct RowDisplay {
-    index: usize,
-    name: String,
-    size: String,
-}
 
 pub struct Gui {
     registry: Arc<Registry>,
@@ -41,12 +34,19 @@ pub struct Gui {
     preview: Option<Preview>,
     preview_hex: Option<String>,
     preview_note: Option<String>,
+    /// Uploaded GPU texture for the current image preview; rebuilt on
+    /// every selection change, dropped (and freed) otherwise.
+    preview_tex: Option<egui::TextureHandle>,
 
     // Table cache
     filter: String,
+    sort: Sort,
     rows: Vec<RowDisplay>,
     rows_filter_applied: String,
     rows_for_len: usize,
+    /// Set false when `sort` changes so the cache rebuilds even with an
+    /// unchanged filter.
+    rows_sorted: bool,
 
     // Operations
     running: Option<RunningOp>,
@@ -82,10 +82,13 @@ impl Gui {
             preview: None,
             preview_hex: None,
             preview_note: None,
+            preview_tex: None,
             filter: String::new(),
+            sort: Sort::default(),
             rows: Vec::new(),
             rows_filter_applied: String::new(),
             rows_for_len: 0,
+            rows_sorted: true,
             running: None,
             last_job: None,
             repack_output: None,
@@ -119,12 +122,13 @@ impl Gui {
         self.preview = None;
         self.preview_hex = None;
         self.preview_note = None;
+        self.preview_tex = None;
         self.error = None;
         self.filter.clear();
         self.spawn_job(ctx, Job::Open { input: path });
     }
 
-    fn drain_worker(&mut self) {
+    fn drain_worker(&mut self, ctx: &egui::Context) {
         let mut finished = None;
         if let Some(op) = &mut self.running {
             loop {
@@ -141,11 +145,11 @@ impl Gui {
         }
         if let Some(result) = finished {
             self.running = None;
-            self.finish(result);
+            self.finish(ctx, result);
         }
     }
 
-    fn finish(&mut self, result: Result<Outcome, VnforgeError>) {
+    fn finish(&mut self, ctx: &egui::Context, result: Result<Outcome, VnforgeError>) {
         match result {
             Ok(Outcome::Opened {
                 detection,
@@ -163,7 +167,7 @@ impl Gui {
                 // key dialog immediately instead of a silent table.
                 if count > 0 {
                     self.selected = Some(0);
-                    self.load_preview(0);
+                    self.load_preview(ctx, 0);
                 }
             }
             Ok(Outcome::Unpacked(report)) => {
@@ -183,6 +187,13 @@ impl Gui {
                     .clone()
                     .unwrap_or_else(|| PathBuf::from("salida"));
                 self.status = format!("Reempaquetado → {}", out.display());
+            }
+            Ok(Outcome::Saved { name, path, bytes }) => {
+                self.status = format!(
+                    "Guardado {name} ({}) → {}",
+                    human_bytes(bytes),
+                    path.display()
+                );
             }
             Err(VnforgeError::Cancelled) => {
                 self.status = "Cancelado — el resultado puede haber quedado parcial.".into();
@@ -354,7 +365,7 @@ impl Gui {
                 self.status = "Claves guardadas.".into();
                 match dialog.retry {
                     Retry::Job(job) => self.spawn_job(ctx, job),
-                    Retry::Preview { index } => self.load_preview(index),
+                    Retry::Preview { index } => self.load_preview(ctx, index),
                 }
             }
         } else if close {
@@ -366,37 +377,84 @@ impl Gui {
     // Preview
     // ------------------------------------------------------------------
 
-    fn load_preview(&mut self, index: usize) {
+    /// "Guardar entrada…": pick a destination and decode just this entry
+    /// on a worker thread.
+    fn ask_save_entry(&mut self, ctx: &egui::Context, index: usize) {
+        let Some(handle) = &self.handle else { return };
+        let Ok(entry) = handle.entry(index) else {
+            return;
+        };
+        let default_name = entry
+            .name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("entrada")
+            .to_owned();
+        let engine = self
+            .detection
+            .as_ref()
+            .map(|d| d.engine)
+            .expect("browse handle implies detection");
+        let Some(input) = self.path.clone() else {
+            return;
+        };
+        let Some(output) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        self.spawn_job(
+            ctx,
+            Job::SaveEntry {
+                input,
+                index,
+                output,
+                engine,
+            },
+        );
+    }
+
+    fn load_preview(&mut self, ctx: &egui::Context, index: usize) {
         self.preview = None;
         self.preview_hex = None;
         self.preview_note = None;
+        self.preview_tex = None;
         let Some(handle) = &self.handle else { return };
         let Ok(entry) = handle.entry(index) else {
             return;
         };
         if entry.uncompressed_size > MAX_INLINE_ENTRY {
             self.preview_note = Some(format!(
-                "Entrada demasiado grande para la vista previa ({}) — desempaqueta el archivo.",
+                "Entrada demasiado grande para la vista previa ({}) — «Guardar entrada…» sí funciona.",
                 human_bytes(entry.uncompressed_size)
             ));
             return;
         }
         match handle.read_entry(index) {
             Ok(bytes) => {
-                let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-                let slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
-                let decoded = decode_preview(slice);
-                if matches!(decoded, Preview::Binary) {
-                    let head = &slice[..slice.len().min(crate::preview::MAX_HEX_BYTES)];
-                    self.preview_hex = Some(hex_dump(head));
+                // Extension-aware decode (pure, in `preview`): images use
+                // the full bytes, text keeps the 64 KiB preview cap. Runs
+                // on the UI thread like every preview — capped by
+                // MAX_INLINE_ENTRY and `decode_image`'s decoder limits.
+                let (decoded, note) = decode_entry_preview(&entry.name, &bytes);
+                self.preview_note = note;
+                match &decoded {
+                    Preview::Image { image } => {
+                        let name = entry.name.rsplit(['/', '\\']).next().unwrap_or("imagen");
+                        self.preview_tex = Some(ctx.load_texture(
+                            name,
+                            image.clone(),
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    Preview::Binary => {
+                        let head = &bytes[..bytes.len().min(crate::preview::MAX_HEX_BYTES)];
+                        self.preview_hex = Some(hex_dump(head));
+                    }
+                    Preview::Text { .. } => {}
                 }
                 self.preview = Some(decoded);
-                if truncated {
-                    self.preview_note = Some(format!(
-                        "Mostrando los primeros {}.",
-                        human_bytes(MAX_PREVIEW_BYTES as u64)
-                    ));
-                }
             }
             Err(VnforgeError::MissingKey {
                 engine,
@@ -434,10 +492,13 @@ impl Gui {
             self.rows_filter_applied.clear();
             return;
         };
-        if self.rows_filter_applied == self.filter && self.rows_for_len == handle.len() {
+        if self.rows_filter_applied == self.filter
+            && self.rows_for_len == handle.len()
+            && !self.rows_sorted
+        {
             return;
         }
-        self.rows = visible_indices(handle.entries(), &self.filter)
+        let mut rows = visible_indices(handle.entries(), &self.filter)
             .into_iter()
             .map(|index| {
                 // Disjoint-field borrow: `handle` is immutably borrowed,
@@ -447,12 +508,16 @@ impl Gui {
                 RowDisplay {
                     index,
                     name: e.name.clone(),
-                    size: human_bytes(e.uncompressed_size),
+                    size: e.uncompressed_size,
+                    size_text: human_bytes(e.uncompressed_size),
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        sort_rows(&mut rows, self.sort);
+        self.rows = rows;
         self.rows_filter_applied = self.filter.clone();
         self.rows_for_len = handle.len();
+        self.rows_sorted = true;
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -665,6 +730,10 @@ impl Gui {
                 "Filtrar por nombre…",
                 InputWidth::Fill,
             );
+            if ui.ghost_button(self.sort.label()).clicked() {
+                self.sort = self.sort.next();
+                self.rows_sorted = false;
+            }
             if let Some(handle) = &self.handle {
                 if handle.len() > MAX_VISIBLE_ROWS {
                     ui.metadata_label(format!(
@@ -678,6 +747,7 @@ impl Gui {
         ui.space_inline();
         let selected = self.selected;
         let mut clicked = None;
+        let mut save_from_row = None;
         let rows = &self.rows;
         if rows.is_empty() {
             ui.muted_label("Sin entradas que coincidan con el filtro.".to_owned());
@@ -700,22 +770,29 @@ impl Gui {
                 for row in rows {
                     body.row(24.0, |mut r| {
                         r.col(|ui| {
-                            ui.metadata_label(row.size.clone());
+                            ui.metadata_label(row.size_text.clone());
                         });
                         r.col(|ui| {
-                            if ui
-                                .selectable_label(selected == Some(row.index), &row.name)
-                                .clicked()
-                            {
+                            let resp = ui.selectable_label(selected == Some(row.index), &row.name);
+                            if resp.clicked() {
                                 clicked = Some(row.index);
                             }
+                            resp.context_menu(|ui| {
+                                if ui.button("Guardar entrada…").clicked() {
+                                    save_from_row = Some(row.index);
+                                    ui.close();
+                                }
+                            });
                         });
                     });
                 }
             });
         if let Some(index) = clicked {
             self.selected = Some(index);
-            self.load_preview(index);
+            self.load_preview(ui.ctx(), index);
+        }
+        if let Some(index) = save_from_row {
+            self.ask_save_entry(ui.ctx(), index);
         }
     }
 
@@ -744,6 +821,18 @@ impl Gui {
             ));
         });
         ui.space_inline();
+        let busy = self.running.is_some();
+        let ctx = ui.ctx().clone();
+        if ui
+            .add_enabled(
+                !busy,
+                modern_egui::theme::StyledButton::secondary("Guardar entrada…"),
+            )
+            .clicked()
+        {
+            self.ask_save_entry(&ctx, index);
+        }
+        ui.space_inline();
         if let Some(note) = &self.preview_note {
             ui.muted_label(note.clone());
             ui.space_inline();
@@ -756,6 +845,19 @@ impl Gui {
                     .show(ui, |ui| {
                         ui.add(egui::Label::new(egui::RichText::new(text).monospace()));
                     });
+            }
+            Some(Preview::Image { image }) => {
+                ui.metadata_label(format!("{} × {} px", image.width(), image.height()));
+                let max_side = ui.ctx().input(|i| i.max_texture_side);
+                if image.width() > max_side || image.height() > max_side {
+                    ui.muted_label(format!(
+                        "Imagen más grande que la textura máxima del GPU ({max_side} px) — \
+                         «Guardar entrada…» para verla con un visor externo."
+                    ));
+                } else if let Some(tex) = &self.preview_tex {
+                    let max = ui.available_size();
+                    ui.add(egui::Image::from_texture(tex).max_size(max));
+                }
             }
             Some(Preview::Binary) => {
                 ui.metadata_label("Binario".to_owned());
@@ -789,7 +891,7 @@ impl eframe::App for Gui {
             }
         }
         self.pick_dropped_file(ctx);
-        self.drain_worker();
+        self.drain_worker(ctx);
         self.rebuild_rows();
     }
 

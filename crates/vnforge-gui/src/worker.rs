@@ -77,6 +77,36 @@ pub fn run_job(
             })?
             .repack_with(input, translations, output, &ctx)
             .map(|()| Outcome::Repacked),
+        Job::SaveEntry {
+            input,
+            index,
+            output,
+            engine,
+        } => {
+            let adapter = registry
+                .adapter(engine)
+                .ok_or_else(|| VnforgeError::UnknownFormat {
+                    path: format!("engine `{engine}` not registered").into(),
+                })?;
+            // Re-open on the worker thread: index parsing is the cheap
+            // part now, and a self-contained job inherits the key-retry
+            // flow for free.
+            let handle = adapter.open(input, &ctx)?;
+            let name = handle
+                .entry(*index)?
+                .name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("entrada")
+                .to_owned();
+            let bytes = handle.read_entry(*index)?;
+            std::fs::write(output, &bytes).map_err(|e| VnforgeError::io(output.clone(), e))?;
+            Ok(Outcome::Saved {
+                name,
+                path: output.clone(),
+                bytes: bytes.len() as u64,
+            })
+        }
     }
 }
 
@@ -277,5 +307,77 @@ mod tests {
             other => panic!("expected keyed unpack to succeed, got {other:?}"),
         }
         std::fs::remove_dir_all(out).ok();
+    }
+
+    #[test]
+    fn save_entry_writes_the_same_bytes_the_handle_reads() {
+        let reg = registry();
+        let out = tempfile::tempdir().unwrap().keep().join("saved");
+        let job = Job::SaveEntry {
+            input: fixture("kirikiri.xp3"),
+            index: 0,
+            output: out.clone(),
+            engine: "kirikiri",
+        };
+        // Independent oracle: read entry 0 through a fresh handle.
+        let ctx = OpContext {
+            options: EngineOptions::new(),
+            progress: None,
+            cancel: CancelToken::new(),
+        };
+        let expected = reg
+            .adapter("kirikiri")
+            .unwrap()
+            .open(&fixture("kirikiri.xp3"), &ctx)
+            .unwrap()
+            .read_entry(0)
+            .unwrap();
+
+        let op = spawn_with(
+            &reg,
+            job,
+            EngineOptions::new(),
+            egui::Context::default(),
+            CancelToken::new(),
+        );
+        let (_, outcome) = drain(&op);
+        match outcome.expect("worker finished") {
+            Ok(Outcome::Saved { name, path, bytes }) => {
+                assert!(!name.is_empty());
+                assert_eq!(bytes, expected.len() as u64);
+                assert_eq!(path, out);
+                assert_eq!(std::fs::read(&out).unwrap(), expected);
+            }
+            other => panic!("expected Saved, got {other:?}"),
+        }
+        std::fs::remove_file(out).ok();
+    }
+
+    #[test]
+    fn save_entry_on_a_protected_archive_asks_for_the_key() {
+        // Same MissingKey → key-dialog → Retry::Job loop as unpack: the
+        // save path must inherit it, not invent its own error handling.
+        let reg = registry();
+        let out = tempfile::tempdir().unwrap().keep().join("never.png");
+        let op = spawn_with(
+            &reg,
+            Job::SaveEntry {
+                input: fixture("kirikiri_protected.xp3"),
+                index: 0,
+                output: out.clone(),
+                engine: "kirikiri",
+            },
+            EngineOptions::new(), // no VNFORGE_KIRIKIRI_CRYPT
+            egui::Context::default(),
+            CancelToken::new(),
+        );
+        let (_, outcome) = drain(&op);
+        match outcome.expect("worker finished") {
+            Err(VnforgeError::MissingKey { variable, .. }) => {
+                assert_eq!(variable, "VNFORGE_KIRIKIRI_CRYPT");
+            }
+            other => panic!("expected MissingKey, got {other:?}"),
+        }
+        assert!(!out.exists());
     }
 }

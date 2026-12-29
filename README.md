@@ -187,11 +187,20 @@ xdg-desktop-portal, so no GTK):
 
 Archive explorer — capabilities chips (✓ Full / ◐ Partial / ✕ Unsupported, with
 the limitation on hover), the entry table backed by the `OpenArchive` handle
-(filterable), and the preview pane: UTF-8 / UTF-16 / Shift-JIS auto-detected
-with an encoding label (hex fallback for binaries; entries over 16 MiB get a
-hint instead of stalling the frame):
+(filterable, sort cycle: name ↑/↓, size ↓), and the preview pane: UTF-8 /
+UTF-16 / Shift-JIS auto-detected with an encoding label (hex fallback for
+binaries; entries over 16 MiB get a hint instead of stalling the frame):
 
 ![Archive explorer](docs/screenshots/explorer.png)
+
+Image preview — VN CGs are mostly PNG/BMP/TGA/JPEG/WebP; those decode
+straight into the preview pane (under explicit decoder limits: 16384 px per
+side, 512 MiB max allocation, so a hostile archive can't exhaust memory).
+Right-click any row (or use the button in the preview pane) to **Guardar
+entrada…** — decode a single entry to disk without unpacking the whole
+archive; protected entries go through the same key dialog as everything else:
+
+![Image preview + save single entry](docs/screenshots/image-preview.png)
 
 Key prompt — raised by the typed `MissingKey` error while previewing a
 protected entry, built from that engine's `capabilities().required_keys`
