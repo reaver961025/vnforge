@@ -56,10 +56,12 @@ pub struct Gui {
 
     status: String,
     error: Option<String>,
+    /// `vnforge-gui [archive]`: opened on the first `logic` call.
+    boot_path: Option<PathBuf>,
 }
 
 impl Gui {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, boot_path: Option<PathBuf>) -> Self {
         theme::apply(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         let cjk = crate::fonts::install_cjk_fonts(&cc.egui_ctx);
@@ -90,6 +92,7 @@ impl Gui {
             key_dialog: None,
             status,
             error: None,
+            boot_path,
         }
     }
 
@@ -155,6 +158,13 @@ impl Gui {
                 self.handle = Some(handle);
                 self.error = None;
                 self.status = format!("{count} entradas — selecciona una para previsualizarla");
+                // Land the user (and the scriptable boot path) on the first
+                // entry right away: for protected archives this surfaces the
+                // key dialog immediately instead of a silent table.
+                if count > 0 {
+                    self.selected = Some(0);
+                    self.load_preview(0);
+                }
             }
             Ok(Outcome::Unpacked(report)) => {
                 self.status = format!(
@@ -631,7 +641,7 @@ impl Gui {
                 ui.vertical_centered(|ui| {
                     ui.space_inline();
                     ui.strong_label("Arrastra un archivo aquí".to_owned());
-                    ui.muted_label("…o".to_owned());
+                    ui.muted_label("…o simplemente pulsa el botón".to_owned());
                     if ui.secondary_button("Elegir archivo…").clicked() {
                         if let Some(p) = rfd::FileDialog::new().pick_file() {
                             self.start_open(ui.ctx(), p);
@@ -773,6 +783,11 @@ impl eframe::App for Gui {
     /// `request_repaint` — the right place to drain the worker channel
     /// (our sink calls `request_repaint`, so progress updates land here).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(path) = self.boot_path.take() {
+            if self.running.is_none() && self.handle.is_none() {
+                self.start_open(ctx, path);
+            }
+        }
         self.pick_dropped_file(ctx);
         self.drain_worker();
         self.rebuild_rows();
