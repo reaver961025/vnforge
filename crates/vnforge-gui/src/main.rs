@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod design;
 mod fonts;
 mod keydialog;
 mod preview;
@@ -32,8 +33,8 @@ fn main() -> eframe::Result {
     let boot_translate = args.next().as_deref() == Some("--translate");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([900.0, 540.0]),
+            .with_inner_size([1280.0, 780.0])
+            .with_min_inner_size([920.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
