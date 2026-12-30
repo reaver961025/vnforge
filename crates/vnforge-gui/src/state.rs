@@ -125,7 +125,84 @@ pub struct RunningOp {
 pub enum Mode {
     #[default]
     Browse,
+    Gallery,
     Translate,
+}
+
+/// Active tab inside the right-hand inspector/preview panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PreviewTab {
+    #[default]
+    Preview,
+    Metadata,
+    Hex,
+}
+
+/// Coarse file category for quick filtering in Browser / Gallery views.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EntryKind {
+    #[default]
+    All,
+    Image,
+    Script,
+    Audio,
+    Other,
+}
+
+impl EntryKind {
+    pub const ALL: [EntryKind; 5] = [
+        EntryKind::All,
+        EntryKind::Image,
+        EntryKind::Script,
+        EntryKind::Audio,
+        EntryKind::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EntryKind::All => "Todas",
+            EntryKind::Image => "Imágenes",
+            EntryKind::Script => "Scripts",
+            EntryKind::Audio => "Audio",
+            EntryKind::Other => "Otros",
+        }
+    }
+}
+
+/// Classify an archive entry by its file extension.
+pub fn entry_kind(name: &str) -> EntryKind {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "dds" | "gif" | "ico" | "qoi" | "tga"
+        | "tif" | "tiff" => EntryKind::Image,
+        "ks" | "tjs" | "txt" | "ybn" | "ysb" | "rpy" | "rpym" | "lsb" | "lsc" | "scn"
+        | "scr" | "json" | "xml" | "ini" | "csv" | "seen" | "ss" | "arc" => EntryKind::Script,
+        "ogg" | "wav" | "mp3" | "flac" | "opus" | "wma" | "m4a" | "aac" | "pcm" => {
+            EntryKind::Audio
+        }
+        _ => EntryKind::Other,
+    }
+}
+
+/// Return the top-level directory prefix of an entry name (or `""` for root).
+pub fn top_dir(name: &str) -> &str {
+    match name.find(['/', '\\']) {
+        Some(pos) => &name[..pos],
+        None => "",
+    }
+}
+
+/// Status filter tabs in the translation editor.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TranslateFilter {
+    #[default]
+    All,
+    Pending,
+    Translated,
 }
 
 /// Pure editing state for the translation view: the extracted entries
@@ -222,6 +299,35 @@ impl TranslateState {
                 break;
             }
             let tr = self.translations.get(i).map(String::as_str).unwrap_or("");
+            if needle.is_empty()
+                || e.id.to_lowercase().contains(&needle)
+                || e.source.to_lowercase().contains(&needle)
+                || tr.to_lowercase().contains(&needle)
+            {
+                out.push(i);
+            }
+        }
+        out
+    }
+
+    /// Row indices matching both the text filter and status tab.
+    pub fn visible_indices_filtered(&self, mode: TranslateFilter) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut out = Vec::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            if out.len() >= MAX_VISIBLE_ROWS {
+                break;
+            }
+            let tr = self.translations.get(i).map(String::as_str).unwrap_or("");
+            let is_translated = !tr.trim().is_empty();
+            let matches_mode = match mode {
+                TranslateFilter::All => true,
+                TranslateFilter::Pending => !is_translated,
+                TranslateFilter::Translated => is_translated,
+            };
+            if !matches_mode {
+                continue;
+            }
             if needle.is_empty()
                 || e.id.to_lowercase().contains(&needle)
                 || e.source.to_lowercase().contains(&needle)
@@ -550,5 +656,25 @@ mod tests {
         assert_eq!(short.trim_end_matches('…').chars().count(), 10);
         // truncation happens after newline flattening, not before
         assert_eq!(short_text("ab\ncd", 4), "ab c…");
+    }
+
+    #[test]
+    fn entry_kind_and_top_dir_classification() {
+        assert_eq!(entry_kind("bg/classroom.PNG"), EntryKind::Image);
+        assert_eq!(entry_kind("script/scene_01.ks"), EntryKind::Script);
+        assert_eq!(entry_kind("bgm/theme.ogg"), EntryKind::Audio);
+        assert_eq!(entry_kind("system/config.dat"), EntryKind::Other);
+        assert_eq!(top_dir("bg/classroom.png"), "bg");
+        assert_eq!(top_dir("fg\\aoi.png"), "fg");
+        assert_eq!(top_dir("readme.txt"), "");
+    }
+
+    #[test]
+    fn translate_state_status_filters() {
+        let mut st = translate_state();
+        st.translations[1] = "adiós".into();
+        assert_eq!(st.visible_indices_filtered(TranslateFilter::All), vec![0, 1, 2]);
+        assert_eq!(st.visible_indices_filtered(TranslateFilter::Pending), vec![0, 2]);
+        assert_eq!(st.visible_indices_filtered(TranslateFilter::Translated), vec![1]);
     }
 }
